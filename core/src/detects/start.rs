@@ -748,16 +748,22 @@ fn said_by_consumer<'a>(
 /// unit reads its durable alone, as it did before units with state
 /// took a lease, and says so: it then deletes no consumer a version
 /// with state left, and where it has no durable yet, it starts
-/// after the furthest snapshot alone.
+/// after the furthest snapshot alone. A list that lacks a consumer of
+/// the unit fails the attempt of both.
 pub(super) fn readers(unit: &Attempt) -> Result<Vec<UnitConsumer>, String> {
     let Attempt { handle, js, stream, place, durable, stateful, .. } = *unit;
-    let theirs = match js.consumers(&stream) {
+    // a renamed unit has its holdings under the durable of its place too
+    let of_place = durable_of(&Kind::Detect, place);
+    let own = |name: &str| is_named_after(name, durable) || is_named_after(name, &of_place);
+    let alive = || RUNNING.load(Ordering::SeqCst) && !handle.stop.load(Ordering::SeqCst);
+    let theirs = match js.consumers_whole(&stream, &own, &alive) {
         Ok(all) => unit_consumers(&all, &handle.spec.name, place, &durable),
-        Err(e) if stateful => {
+        Err(bus::Unlisted::NotWhole(said)) => return Err(said),
+        Err(bus::Unlisted::NoList(e)) if stateful => {
             let subject = format!("$JS.API.CONSUMER.LIST.{stream}");
             return Err(unanswered(&format!("the consumers of {stream} cannot be listed"), &e, &subject));
         }
-        Err(e) => {
+        Err(bus::Unlisted::NoList(e)) => {
             eprintln!(
                 "[vejas] {}: the consumers of {stream} cannot be listed ({e}): it reads its durable {durable} \
                  alone, as before units with state took a lease (to list them takes the permission to \

@@ -924,7 +924,11 @@ deployment's buckets):
   stream at each start. A stateless unit reads its durable alone without it,
   and says so on its log. It also needs what [every unit that shares a
   durable](https://github.com/cpoder/vejas/blob/master/docs/SUBJECTS.md#durable-consumers)
-  needs.
+  needs. In a cluster, a consumer that elects its leader does not answer for
+  some seconds, and the list comes without it. While a consumer of the unit is
+  missing, the start asks again for ten seconds, then fails with `the consumers
+  of <stream> cannot be listed whole: <name> does not answer` and is tried
+  again.
 - `$JS.API.STREAM.INFO.<stream>`: the unit asks where the stream starts and
   ends, and which stream it is, at each start and once its connection was
   replaced.

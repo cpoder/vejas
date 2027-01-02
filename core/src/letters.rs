@@ -436,13 +436,27 @@ fn said_reads(
     }
 }
 
+/// An error when a consumer of the unit that is asked about, as `own` tells
+/// from its name, is missing from the list: a person asks again.
+fn whole_for(stream: &str, listed: &bus::ConsumerList, own: impl Fn(&str) -> bool) -> Result<(), String> {
+    let lacking: Vec<&str> = listed.missing.iter().map(String::as_str).filter(|name| own(name)).collect();
+    if lacking.is_empty() {
+        return Ok(());
+    }
+    Err(bus::not_whole(stream, &lacking))
+}
+
 /// The subjects that the consumers of `unit` read, `read_with` being the one a
 /// dead letter names, asked when it has none of them.
 fn subjects_read(js: &bus::JetStream, stream: &str, unit: &str, read_with: &str) -> Result<Vec<String>, String> {
     let kind = if unit.starts_with("connector:") { Kind::Connector } else { Kind::Flow };
     let durable = durable_of(&kind, unit);
-    let all = js.consumers(stream)?;
-    let mut names: Vec<String> = unit_consumers(&all, unit, &connectors::places::FILES.known(unit), &durable)
+    let listed = js.consumers(stream)?;
+    let place = connectors::places::FILES.known(unit);
+    let of_place = durable_of(&kind, &place);
+    whole_for(stream, &listed, |name| is_named_after(name, &durable) || is_named_after(name, &of_place))?;
+    let all = listed.consumers;
+    let mut names: Vec<String> = unit_consumers(&all, unit, &place, &durable)
         .into_iter()
         .map(|consumer| consumer.name)
         .chain(all.iter().filter_map(|c| c["name"].as_str()).filter(|name| vejas_connector::durable::is_of_subject(&durable, name)).map(str::to_string))
@@ -476,7 +490,12 @@ pub(crate) fn start_unit(body: &Value, actor: &str) -> Result<Value, (u16, Strin
     let detect = unit.starts_with("detect:");
     let kind = if unit.starts_with("connector:") { Kind::Connector } else { Kind::Flow };
     let mut durable = durable_of(&kind, unit);
-    let all = js.consumers(stream).map_err(unread)?;
+    let listed = js.consumers(stream).map_err(unread)?;
+    // a bridge names its unit after the durable it reads
+    let bridge = unit.strip_prefix("connector:").filter(|name| !name.starts_with("flow") && !name.starts_with("detect"));
+    let own = |name: &str| is_named_after(name, &durable) || bridge.is_some_and(|bridge| is_named_after(name, bridge));
+    whole_for(stream, &listed, own).map_err(unread)?;
+    let all = listed.consumers;
     let of = |durable: &str| -> Vec<Value> {
         let theirs = |info: &&Value| {
             let name = info["name"].as_str().unwrap_or_default();
@@ -487,8 +506,7 @@ pub(crate) fn start_unit(body: &Value, actor: &str) -> Result<Value, (u16, Strin
         all.iter().filter(theirs).cloned().collect()
     };
     let mut theirs = of(&durable);
-    // a bridge names its unit after the durable it reads
-    if let Some(bridge) = unit.strip_prefix("connector:").filter(|name| theirs.is_empty() && !name.starts_with("flow") && !name.starts_with("detect")) {
+    if let Some(bridge) = bridge.filter(|_| theirs.is_empty()) {
         (durable, theirs) = (bridge.to_string(), of(bridge));
     }
     if theirs.is_empty() {

@@ -3218,6 +3218,106 @@ enum Pulled {
     Gone(String),
 }
 
+/// A list of the consumers of a stream.
+#[derive(Default)]
+pub struct ConsumerList {
+    /// Each as the server gave it; none of those of `missing`.
+    pub consumers: Vec<Value>,
+    /// The names that the server counts and did not get an answer for.
+    pub missing: Vec<String>,
+}
+
+/// Why there is no whole list of consumers.
+#[derive(Debug)]
+pub enum Unlisted {
+    /// No list came.
+    NoList(String),
+    /// A list came without names that matter.
+    NotWhole(String),
+}
+
+impl Unlisted {
+    /// The line that says it.
+    pub fn into_said(self) -> String {
+        match self {
+            Unlisted::NoList(said) | Unlisted::NotWhole(said) => said,
+        }
+    }
+}
+
+/// What is said of a list of the consumers of `stream` that lacks `missing`.
+pub fn not_whole(stream: &str, missing: &[&str]) -> String {
+    let first = missing.iter().take(3).copied().collect::<Vec<_>>().join(", ");
+    let (more, answer) = match missing.len() {
+        1 => (String::new(), "does not answer"),
+        n if n <= 3 => (String::new(), "do not answer"),
+        n => (format!(" and {} more", n - 3), "do not answer"),
+    };
+    format!("the consumers of {stream} cannot be listed whole: {first}{more} {answer}")
+}
+
+/// Read every page of a list of consumers, `page` giving the one that begins at
+/// an offset, None when it may not be asked for.
+fn pages(mut page: impl FnMut(u64) -> Result<Option<Value>, String>) -> Result<Option<ConsumerList>, String> {
+    let mut listed = ConsumerList::default();
+    let mut offset = 0;
+    loop {
+        let Some(said) = page(offset)? else { return Ok(None) };
+        let got = said["consumers"].as_array().cloned().unwrap_or_default();
+        let given = got.len() as u64;
+        listed.consumers.extend(got);
+        let missing = said["missing"].as_array().into_iter().flatten();
+        listed.missing.extend(missing.filter_map(|name| name.as_str().map(str::to_string)));
+        // a page gives fewer than it counted when names are missing, or none
+        let next = match said["limit"].as_u64() {
+            Some(limit) if limit > 0 => said["offset"].as_u64().unwrap_or(offset).saturating_add(limit),
+            _ => offset + given,
+        };
+        if next <= offset || next >= said["total"].as_u64().unwrap_or(0) {
+            break;
+        }
+        offset = next;
+    }
+    // one whose machines are all gone is given without its state, and is
+    // missing: it is not one that stands at the start
+    let missing = &listed.missing;
+    listed.consumers.retain(|c| c["name"].as_str().is_none_or(|name| !missing.iter().any(|m| m == name)));
+    Ok(Some(listed))
+}
+
+/// How long a list that lacks names that matter is asked for again, and after
+/// what pause: the server takes up to four seconds to give it.
+const WHOLE_WITHIN: Duration = Duration::from_secs(10);
+const LIST_AGAIN_AFTER: Duration = Duration::from_secs(1);
+
+/// The consumers of the first list of `ask` that lacks no name that `matters`.
+fn whole(
+    stream: &str,
+    matters: &dyn Fn(&str) -> bool,
+    alive: &dyn Fn() -> bool,
+    mut ask: impl FnMut() -> Result<Option<ConsumerList>, String>,
+) -> Result<Option<Vec<Value>>, Unlisted> {
+    let first = Instant::now();
+    let mut lacked: Option<String> = None;
+    loop {
+        let listed = match ask() {
+            Ok(Some(listed)) => listed,
+            Ok(None) => return Ok(None),
+            Err(e) => return Err(lacked.map_or(Unlisted::NoList(e), Unlisted::NotWhole)),
+        };
+        let lacking: Vec<&str> = listed.missing.iter().map(String::as_str).filter(|name| matters(name)).collect();
+        if lacking.is_empty() {
+            return Ok(Some(listed.consumers));
+        }
+        let said = not_whole(stream, &lacking);
+        if first.elapsed() >= WHOLE_WITHIN || !alive() {
+            return Err(Unlisted::NotWhole(said));
+        }
+        std::thread::sleep(LIST_AGAIN_AFTER);
+        lacked = Some(said);
+    }
+}
+
 /// A JetStream API reply: the answer, or the server's error with its code
 /// when it gave one (`err_code`).
 fn answer_of(payload: &[u8]) -> Result<Value, (Option<u64>, String)> {
@@ -4386,26 +4486,30 @@ impl JetStream {
     /// the permission to ask for them.
     pub(crate) fn consumer_names(&self, stream: &str) -> Result<Option<Vec<String>>, String> {
         let names = |all: Vec<Value>| all.iter().filter_map(|name| name.as_str().map(str::to_string)).collect();
-        Ok(self.listed_if_allowed("NAMES", stream)?.map(names))
+        Ok(self.listed_if_allowed("NAMES", stream)?.map(|listed| names(listed.consumers)))
     }
 
-    /// The same for the consumers as the server describes them
-    /// ([`JetStream::consumers`]).
-    pub(crate) fn consumers_if_allowed(&self, stream: &str) -> Result<Option<Vec<Value>>, String> {
-        self.listed_if_allowed("LIST", stream)
+    /// The same for the consumers as the server describes them, whole for the
+    /// names that `matters` ([`JetStream::consumers_whole`]).
+    pub(crate) fn consumers_if_allowed(
+        &self,
+        stream: &str,
+        matters: &dyn Fn(&str) -> bool,
+        alive: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<Value>>, String> {
+        whole(stream, matters, alive, || self.listed_if_allowed("LIST", stream)).map_err(Unlisted::into_said)
     }
 
     /// Every page of the consumers of `stream`, by their `NAMES` or as a
     /// `LIST`. Once refused, it is not asked again in this process.
-    fn listed_if_allowed(&self, verb: &str, stream: &str) -> Result<Option<Vec<Value>>, String> {
-        let mut all: Vec<Value> = Vec::new();
+    fn listed_if_allowed(&self, verb: &str, stream: &str) -> Result<Option<ConsumerList>, String> {
         let subject = format!("$JS.API.CONSUMER.{verb}.{stream}");
         let link = &self.shared().link;
-        loop {
+        pages(|offset| {
             if link.refused(&subject) {
                 return Ok(None);
             }
-            let body = json!({ "offset": all.len() }).to_string();
+            let body = json!({ "offset": offset }).to_string();
             // a refused request gets no answer: the refusal is heard on the
             // connection, and ends the wait
             let reply = wait(async {
@@ -4419,20 +4523,14 @@ impl JetStream {
                     }
                 }
             });
-            let page = match reply.map(|reply| reply.map(|reply| answer_of(&reply.payload))) {
-                Some(Ok(Ok(page))) => page,
-                None => return Ok(None),
-                Some(_) if link.refused(&subject) => return Ok(None),
-                Some(Ok(Err((_, e)))) => return Err(format!("the consumers of {stream} cannot be listed: {e}")),
-                Some(Err(e)) => return Err(format!("the consumers of {stream} cannot be listed: {e}")),
-            };
-            let got = page["consumers"].as_array().cloned().unwrap_or_default();
-            let more = !got.is_empty();
-            all.extend(got);
-            if !more || all.len() as u64 >= page["total"].as_u64().unwrap_or(0) {
-                return Ok(Some(all));
+            match reply.map(|reply| reply.map(|reply| answer_of(&reply.payload))) {
+                Some(Ok(Ok(page))) => Ok(Some(page)),
+                None => Ok(None),
+                Some(_) if link.refused(&subject) => Ok(None),
+                Some(Ok(Err((_, e)))) => Err(format!("the consumers of {stream} cannot be listed: {e}")),
+                Some(Err(e)) => Err(format!("the consumers of {stream} cannot be listed: {e}")),
             }
-        }
+        })
     }
 
     /// Give a consumer the `config` it has with what was changed in it. One
@@ -4476,19 +4574,29 @@ impl JetStream {
     }
 
     /// The consumers of `stream`, as the server describes each one (its
-    /// `name`, its `config`, its state), every page of them.
-    pub fn consumers(&self, stream: &str) -> Result<Vec<Value>, String> {
-        let mut all: Vec<Value> = Vec::new();
-        loop {
-            let body = json!({ "offset": all.len() }).to_string();
-            let page = self.api(format!("CONSUMER.LIST.{stream}"), body.into())?;
-            let got = page["consumers"].as_array().cloned().unwrap_or_default();
-            let more = !got.is_empty();
-            all.extend(got);
-            if !more || all.len() as u64 >= page["total"].as_u64().unwrap_or(0) {
-                return Ok(all);
-            }
-        }
+    /// `name`, its `config`, its state), every page of them, as one reading
+    /// gives them: some can be missing. Who decides on the list takes it whole
+    /// ([`JetStream::consumers_whole`]).
+    pub fn consumers(&self, stream: &str) -> Result<ConsumerList, String> {
+        let listed = pages(|offset| {
+            let body = json!({ "offset": offset }).to_string();
+            self.api(format!("CONSUMER.LIST.{stream}"), body.into()).map(Some)
+        })?;
+        Ok(listed.unwrap_or_default())
+    }
+
+    /// The consumers of `stream` once none of the names that `matters` is
+    /// missing from the list. In a cluster a consumer that elects its leader
+    /// does not answer for some seconds: the list is asked for again, for ten
+    /// seconds and while `alive`.
+    pub fn consumers_whole(
+        &self,
+        stream: &str,
+        matters: &dyn Fn(&str) -> bool,
+        alive: &dyn Fn() -> bool,
+    ) -> Result<Vec<Value>, Unlisted> {
+        let all = whole(stream, matters, alive, || self.consumers(stream).map(Some))?;
+        Ok(all.unwrap_or_default())
     }
 
     /// A subscription that hears the ack of the consumer's delivery after its
@@ -6858,7 +6966,7 @@ pub(crate) mod live {
         // what the stream let go of is not counted
         js.purge_subjects("T", ">", Some(5)).unwrap();
         assert_eq!(from(&["t.a", "t.c"], 2), 1, "before the first it holds");
-        assert_eq!(js.consumers("T").unwrap().len(), 0, "none is left behind");
+        assert_eq!(js.consumers("T").unwrap().consumers.len(), 0, "none is left behind");
     }
 
     /// A server that refuses this user the subjects of acks is asked for one,
@@ -8034,13 +8142,13 @@ pub(crate) mod live {
         })
         .unwrap();
         let filter = ["t.in".to_string()];
-        assert!(js.consumers("T").unwrap().is_empty(), "none yet");
+        assert!(js.consumers("T").unwrap().consumers.is_empty(), "none yet");
         for n in 0..300 {
             js.create_pull_consumer("T", &format!("c{n}"), &filter, Duration::from_secs(30), None).unwrap();
         }
         js.create_pull_consumer_as("T", "detect-seq-41-00ff", &filter, Duration::from_secs(30), Some(1), None, &[("vejas_unit", "detect:seq"), ("vejas_term", "41-00ff")])
             .unwrap();
-        let all = js.consumers("T").unwrap();
+        let all = js.consumers("T").unwrap().consumers;
         assert_eq!(all.len(), 301, "past the server's page of 256");
         let tagged: Vec<&Value> = all.iter().filter(|c| c["config"]["metadata"]["vejas_unit"] == "detect:seq").collect();
         assert_eq!(tagged.len(), 1);
@@ -8305,7 +8413,7 @@ pub(crate) mod live {
             assert_eq!(store.get("big").unwrap().as_deref(), Some(bytes.as_slice()));
             assert!(asked.elapsed() < NO_PROGRESS / 2, "{user} waited: {:?}", asked.elapsed());
             let start = Instant::now();
-            while js.consumers("OBJ_S").unwrap().len() != left {
+            while js.consumers("OBJ_S").unwrap().consumers.len() != left {
                 assert!(start.elapsed() < Duration::from_secs(5), "{user}: {left} consumers are left");
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -8545,7 +8653,7 @@ pub(crate) mod live {
         assert_eq!(next("t.in", 4).map(|m| m.0), Some(5), "past the one deleted");
         assert_eq!(js.message_stored("T", 7).unwrap(), None, "past the end");
         assert!(js.message_stored("nowhere", 1).is_err());
-        assert_eq!(js.consumers("T").unwrap().len(), 1, "the one made to ask is gone");
+        assert_eq!(js.consumers("T").unwrap().consumers.len(), 1, "the one made to ask is gone");
         // a purge takes the messages and keeps the sequences
         assert_eq!(js.purge_stream("T").unwrap(), 5);
         assert_eq!((js.message_stored("T", 1), js.message_stored("T", 6), ends()), (Ok(None), Ok(None), (7, 6, 0)));
@@ -8919,6 +9027,94 @@ pub(crate) mod live {
         fn asked(&self) -> Vec<String> {
             std::mem::take(&mut *self.asked.lock().unwrap())
         }
+    }
+
+    /// Answer the list of the consumers of `T` with `said`, given the offset
+    /// asked and the number of the ask; what it returns gives the offsets
+    /// asked.
+    fn played_list(server: &Server, said: impl Fn(u64, usize) -> Value + Send + 'static) -> Arc<Mutex<Vec<u64>>> {
+        let asked: Arc<Mutex<Vec<u64>>> = Arc::default();
+        let seen = asked.clone();
+        let bus = connect_own(&server.url()).unwrap();
+        let mut asks = bus.subscribe("$JS.API.CONSUMER.LIST.T").unwrap();
+        bus.read_by_the_server().unwrap();
+        std::thread::spawn(move || {
+            let _bus = bus;
+            while let Ok(ask) = asks.next_timeout(Duration::from_secs(60)) {
+                let offset = serde_json::from_slice::<Value>(&ask.data).unwrap()["offset"].as_u64().unwrap();
+                let nth = seen.lock().unwrap().len();
+                seen.lock().unwrap().push(offset);
+                ask.respond(said(offset, nth).to_string()).unwrap();
+            }
+        });
+        asked
+    }
+
+    fn listed(total: u64, offset: u64, limit: u64, consumers: &[&str], missing: &[&str]) -> Value {
+        let consumers: Vec<Value> = consumers.iter().map(|name| json!({"name": name})).collect();
+        json!({"total": total, "offset": offset, "limit": limit, "consumers": consumers, "missing": missing})
+    }
+
+    fn names(all: &[Value]) -> Vec<&str> {
+        all.iter().filter_map(|c| c["name"].as_str()).collect()
+    }
+
+    #[test]
+    #[ignore]
+    fn a_list_of_consumers_is_read_to_its_total_when_names_are_missing() {
+        let server = Server::without_jetstream();
+        // the first page gives none of the two it counts; one of the third is
+        // given and missing at once
+        let asked = played_list(&server, |offset, _| match offset {
+            0 => listed(4, 0, 2, &[], &["flow_a", "flow_b"]),
+            _ => listed(4, 2, 2, &["flow_c", "flow_d"], &["flow_d"]),
+        });
+        let all = connect(&server.url()).unwrap().jetstream().consumers("T").unwrap();
+        assert_eq!(names(&all.consumers), ["flow_c"]);
+        assert_eq!(all.missing, ["flow_a", "flow_b", "flow_d"]);
+        assert_eq!(*asked.lock().unwrap(), [0, 2]);
+    }
+
+    #[test]
+    #[ignore]
+    fn a_whole_list_of_consumers_is_waited_for() {
+        let flows = |name: &str| name.starts_with("flow");
+        let server = Server::without_jetstream();
+        let asked = played_list(&server, |_, nth| match nth {
+            0 | 1 => listed(2, 0, 256, &["flow_a"], &["flow_b"]),
+            _ => listed(2, 0, 256, &["flow_a", "flow_b"], &[]),
+        });
+        let js = connect(&server.url()).unwrap().jetstream();
+        let all = js.consumers_whole("T", &flows, &|| true).unwrap();
+        assert_eq!(names(&all), ["flow_a", "flow_b"]);
+        assert_eq!(asked.lock().unwrap().len(), 3);
+
+        // a name that matters to nobody is left out
+        let server = Server::without_jetstream();
+        let asked = played_list(&server, |_, _| listed(2, 0, 256, &["flow_a"], &["panel"]));
+        let js = connect(&server.url()).unwrap().jetstream();
+        assert_eq!(names(&js.consumers_whole("T", &flows, &|| true).unwrap()), ["flow_a"]);
+        assert_eq!(asked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    #[ignore]
+    fn a_list_of_consumers_that_stays_short_is_an_error() {
+        let flows = |name: &str| name.starts_with("flow");
+        let server = Server::without_jetstream();
+        let asked = played_list(&server, |_, _| listed(5, 0, 256, &[], &["panel", "flow_a", "flow_b", "flow_c", "flow_d"]));
+        let js = connect(&server.url()).unwrap().jetstream();
+        let said = "the consumers of T cannot be listed whole: flow_a, flow_b, flow_c and 1 more do not answer";
+        let start = Instant::now();
+        let error = js.consumers_whole("T", &flows, &|| true).unwrap_err();
+        assert!(matches!(&error, Unlisted::NotWhole(e) if e == said), "{error:?}");
+        assert!((WHOLE_WITHIN..WHOLE_WITHIN * 2).contains(&start.elapsed()), "{:?}", start.elapsed());
+        assert!(asked.lock().unwrap().len() >= 9);
+        // one that is to stop asks no more
+        asked.lock().unwrap().clear();
+        assert!(js.consumers_whole("T", &flows, &|| false).is_err());
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        assert_eq!(not_whole("T", &["flow_a"]), "the consumers of T cannot be listed whole: flow_a does not answer");
     }
 
     fn stream(name: &str, subjects: &str) -> Value {

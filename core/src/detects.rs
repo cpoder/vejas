@@ -1029,6 +1029,20 @@ pub(crate) fn holding_consumer(durable: &str, holding: &str) -> String {
     format!("detect-{}-{holding}", durable.strip_prefix("detect_").unwrap_or(durable))
 }
 
+/// Whether `name` is by itself a consumer of the unit whose durable is
+/// `durable`: the durable, one of a subject, or one of a holding
+/// ([`holding_consumer`]). Of one that did not answer, its name is all there is.
+pub(crate) fn is_named_after(name: &str, durable: &str) -> bool {
+    let holding = |rest: &str| {
+        rest.split_once('-').is_some_and(|(took, seed)| {
+            !took.is_empty() && took.bytes().all(|b| b.is_ascii_digit()) && seed.len() == 16 && seed.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    };
+    name == durable
+        || vejas_connector::durable::is_of_subject(durable, name)
+        || name.strip_prefix(&holding_consumer(durable, "")).is_some_and(holding)
+}
+
 /// One of the consumers of the bus stream a detect unit read.
 #[derive(Clone)]
 pub(crate) struct UnitConsumer {
