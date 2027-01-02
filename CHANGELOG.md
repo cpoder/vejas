@@ -83,7 +83,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   runtime on a Kubernetes cluster, against a NATS server installed on its own:
   flows from ConfigMaps or from an image built on the published one, governed
   mode, an optional Ingress. It needs Kubernetes 1.27 and Vejas 0.11.0 or later.
-  See the guide "Kubernetes".
+  A pod has the time that `VEJAS_DRAIN_SECS` and `VEJAS_STOP_SECS` add up to,
+  and 5 s more, to stop, 15 s at least. See the guide "Kubernetes".
 - **A shown run says what the flow answers.** `vjs-run` prints a `respond` line
   after the emits, a golden case holds the answer under `expect_respond`,
   `vejas_run_flow`, `GET /preview` and `vejas_preview` give `respond`, a case
@@ -361,6 +362,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `503 not ready: the bus has no leader`, once the JetStream API has given no
   good answer for 10 s. Without `$JS.API.INFO` in a NATS user's list of
   permissions, `/readyz` does not see that a machine is cut from the others.
+- **A message counts as stored once its stream has given it a sequence.** An
+  answer "duplicate" with no sequence, which a cluster can give while the first
+  copy is being stored, is read as "duplicate message id is in process"
+  (10158), and the publish is tried again.
+- **Nothing is handed to the bus while the connection is known to be down.** A
+  publish that waits for its stream, and a write or a delete of a key that no
+  revision guards, wait for the connection within their 5 s, and are not sent
+  when it does not come back in that time.
 - **A source whose file is renamed goes on where it stopped**: the offsets and
   shares of `kafka-in`, the schedule of a timer or a poll, the lease and the
   MQTT session follow the file (ADR-0047). `GET /topology` gives each

@@ -21,7 +21,7 @@ spec:
       automountServiceAccountToken: false
       # a Service named vejas or nats would add VEJAS_PORT, NATS_PORT and the like
       enableServiceLinks: false
-      terminationGracePeriodSeconds: 15
+      terminationGracePeriodSeconds: {{ include "vejas.grace" . }}
       {{- with .Values.image.pullSecrets }}
       imagePullSecrets:
         {{- range . }}

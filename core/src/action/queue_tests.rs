@@ -99,6 +99,9 @@ struct Bench {
     /// The kind before whose record another instance sweeps, once, the claim
     /// being past its life.
     swept_before: Cell<&'static str>,
+    /// The kind after whose record another instance sweeps, once, the claim
+    /// being past its life.
+    swept_after: Cell<&'static str>,
     /// The run of this claim records its outcome while the audit takes the
     /// sweep's `proposal-unknown`.
     ends_during: RefCell<Option<(Stored, Outcome)>>,
@@ -135,6 +138,10 @@ impl Desk for Bench {
             }
         }
         to_audit(&self.server.js, record)?;
+        if record["kind"] == self.swept_after.get() {
+            self.swept_after.set("");
+            self.sweep_after_the_claim(record["proposal"].as_str().unwrap());
+        }
         if record["kind"] == self.dies_at.get() {
             panic!("the instance dies");
         }
@@ -170,6 +177,7 @@ impl Bench {
             dies_at: Cell::new(""),
             unheard: Cell::new(("", 0)),
             swept_before: Cell::new(""),
+            swept_after: Cell::new(""),
             ends_during: RefCell::new(None),
             secret_unread: Cell::new(false),
         }
@@ -670,7 +678,7 @@ fn the_outcome_of_a_run_that_outlives_its_claim_replaces_what_the_sweep_said() {
     assert_eq!(record["claim"], bench.audited("proposal-running")["write"]);
     // what the sweep said is no longer so
     assert!(record["reason"].is_null() && record["write_id"] == bench.audited("proposal-done")["write"], "{record}");
-    assert_eq!(bench.audit_kinds(), ["proposal-running", "proposal-unknown", "proposal-done"]);
+    assert_eq!(bench.audit_kinds(), ["proposal-running", "proposal-unknown", "proposal-done", "proposal-done"]);
     assert_eq!(said(&mut events), ["submitted", "unknown", "done"]);
     assert_eq!(bench.made(), 1);
     // `unknown` over another claim is not this run's to replace
@@ -684,6 +692,21 @@ fn the_outcome_of_a_run_that_outlives_its_claim_replaces_what_the_sweep_said() {
     let answer = recorded(&bench, &mine, "ana", &Outcome::unrun(&mine.record["shown"], "not run"));
     assert!(answer["recorded"].as_str().unwrap().contains("is unknown already"), "{answer}");
     assert_eq!(bench.record(&id), other);
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_sweep_between_the_audit_of_an_end_and_its_record_leaves_the_end_last_in_the_audit() {
+    let bench = Bench::new("queue-swept-after");
+    let id = bench.asked();
+    bench.swept_after.set("proposal-done");
+    let answer = bench.approve(&id).unwrap();
+    assert!(answer["ok"] == true && answer.get("recorded").is_none(), "{answer}");
+    bench.ended(&id, "done");
+    assert_eq!(bench.audit_kinds(), ["proposal-running", "proposal-done", "proposal-unknown", "proposal-done"]);
+    let last = bench.audit_records().pop().unwrap();
+    assert!(last["again"] == true && last["write"] == bench.record(&id)["write_id"], "{last}");
+    assert_eq!(bench.made(), 1);
 }
 
 #[test]
