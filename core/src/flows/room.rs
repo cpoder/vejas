@@ -195,13 +195,13 @@ impl Resending<'_, '_> {
     /// refused for what it is (`refused`), or which a person released.
     fn settle(&mut self, waits: Unstored, refused: Option<bus::Refused>, at: Option<Try>) {
         let Unstored { mut run, duplicates, number, emits } = waits;
-        let last_error = refused.as_ref().or(emits.front().map(|(_, r)| r)).map(|r| r.error.clone()).unwrap_or_default();
+        let why = refused.as_ref().or(emits.front().map(|(_, r)| r)).map(|r| r.error.clone()).unwrap_or_default();
         run.held = Some(HoldNote {
             service: THE_BUS.to_string(),
             millis: self.began.elapsed().as_millis() as u64,
             tries: self.tries,
             probes: at.map_or(0, |at| at.probes),
-            last_error,
+            last_error: why,
         });
         let answered = bus::Answered { refused: refused.into_iter().collect(), duplicates };
         let acked = settle(vec![run], &Ok(answered), self.unit, self.guard, self.owed);

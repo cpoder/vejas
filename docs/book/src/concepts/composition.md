@@ -272,6 +272,7 @@ PROBE_MAX_MS = 60000
   bus gives it again.
 - An `api` flow is never held: it answers at once, 502 or 504, or its catch
   runs. A run that is shown makes no call.
+
 ## An emit the bus has no room for
 
 A flow or a detect unit also holds when the stream of one of its emits has no
