@@ -12,6 +12,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use nix::time::{clock_gettime, ClockId};
 use regex::{Captures, Regex, RegexBuilder};
 use regex_syntax::hir::{Hir, HirKind};
 use serde_json::{Map, Value};
@@ -265,6 +266,11 @@ fn captured(pattern: &Regex, found: &Captures, meter: &mut Meter) -> Result<Valu
     Ok(Value::Object(groups))
 }
 
+/// The time this thread has worked.
+fn worked() -> Duration {
+    clock_gettime(ClockId::CLOCK_THREAD_CPUTIME_ID).map(Duration::from).unwrap_or_default()
+}
+
 /// `text` with each match of the pattern replaced.
 fn rewritten(
     text: &str,
@@ -273,13 +279,15 @@ fn rewritten(
     at: &At,
     meter: &mut Meter,
 ) -> Result<String, String> {
-    let started = Instant::now();
+    let started = (Instant::now(), worked());
     let mut out = String::new();
     let mut last = 0;
     let mut replace = |found: std::ops::Range<usize>, groups: Option<&Captures>| -> Result<(), String> {
         // a search may read far past its match, so that the searches of one
         // call are not bounded by the length of the text alone
-        if started.elapsed() > REWRITE_TIME {
+        // the thread's own time, asked once the clock has passed it: a busy
+        // machine fails no rewrite that asks nothing unusual
+        if started.0.elapsed() > REWRITE_TIME && worked().saturating_sub(started.1) > REWRITE_TIME {
             return Err(meter.refuse(at.say(format!(
                 "rewrite: its searches have taken more than {} s: a pattern that reads far past each match does that",
                 REWRITE_TIME.as_secs()
