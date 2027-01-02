@@ -207,7 +207,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `VEJAS_APPROVAL_TOKEN` set, a call over `/mcp` runs the tool up to the call
   that acts and answers an action, with the card a person reads: the call, the
   messages and the marks, and what was read. Approved once, it makes the call,
-  sends and remembers, and the queue and the audit say what was done. The
+  sends and remembers, and the queue and the audit say what was done. The same
+  call made again while its action waits or runs answers that action. The
   outcome is `done`, `failed` or `unknown`, and says what became of the call
   (`accepted`, `refused`, `no answer`, `not sent`) and which messages and marks
   got there. `GET /proposals/{id}` gives whole what a card may cut while the

@@ -248,11 +248,12 @@ fn stored(id: &str, kind: &str, status: &str, tool: &str, input: Value) -> Store
 }
 
 #[test]
-fn only_a_pending_action_of_the_same_tool_on_the_same_arguments_is_that_call() {
+fn only_a_pending_or_running_action_of_the_same_tool_on_the_same_arguments_is_that_call() {
     let args = json!({"a": 1, "b": [2]});
     let listed = vec![
         stored("kind", "version", "pending", "t", args.clone()),
-        stored("status", "action", "running", "t", args.clone()),
+        stored("done", "action", "done", "t", args.clone()),
+        stored("unknown", "action", "unknown", "t", args.clone()),
         stored("tool", "action", "pending", "u", args.clone()),
         stored("args", "action", "pending", "t", json!({"a": 1, "b": [3]})),
         stored("expired", "action", "pending", "t", args.clone()),
@@ -272,4 +273,16 @@ fn only_a_pending_action_of_the_same_tool_on_the_same_arguments_is_that_call() {
     });
     assert_eq!(found.unwrap()["id"], "this");
     assert_eq!(looked, ["expired", "elsewhere", "this"]);
+}
+
+#[test]
+fn a_call_made_while_its_action_runs_answers_that_action() {
+    let args = json!({"a": 1});
+    let found = |status| waiting_among(vec![stored("this", "action", status, "t", args.clone())], "t", &args, |s| s.record);
+    for status in ["pending", "running"] {
+        assert_eq!(found(status).unwrap()["status"], status);
+    }
+    for status in ["done", "failed", "rejected", "expired", "unknown"] {
+        assert_eq!(found(status), None, "{status}");
+    }
 }
