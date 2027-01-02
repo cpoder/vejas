@@ -33,6 +33,12 @@ of cron, with `TIMEZONE`, which has no default (ADR-0053).**
    turn for all that it missed. A timer says `MISSED`: `last`, `all` (1,000 at
    most) or `none`.
 
+5. **A poll's turn that is not over is taken again**, after one minute, then
+   twice as long each time, 30 minutes at most, until the calendar's next time:
+   with a daily calendar, the next beat is a day away. The record does not move
+   meanwhile. `exec-source` is not run again, as its command may have done a part
+   of its work.
+
 ## Consequences
 
 - A tick says the day of its turn (`date`), so that a flow does not ask a clock.

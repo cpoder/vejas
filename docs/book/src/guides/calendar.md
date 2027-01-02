@@ -12,6 +12,7 @@ is for.
 driver "timer"
 CRON = "0 6 * * MON-FRI"
 TIMEZONE = "Europe/Paris"
+MISSED = "all"
 SUBJECT = "vx.orders.daily"
 PAYLOAD = {"job": "orders"}
 ```
@@ -19,6 +20,8 @@ PAYLOAD = {"job": "orders"}
 `CRON` has five fields, the minute first: minute, hour, day of the month, month,
 day of the week. [The schedule](../concepts/connectors.md#the-schedule-of-a-poll-and-of-a-timer)
 says what each takes. `TIMEZONE` is needed: there is no default zone.
+`MISSED = "all"` is there for the days when nothing ran at 06:00: each of them
+gets its tick, [after the stop](#after-a-stop).
 
 The line of the start says the calendar and the next turn, as the clocks of the
 zone show it:
@@ -78,9 +81,24 @@ after one or more turns were due, `MISSED` says what the timer does:
 | `"all"` | one tick for each, the oldest first, each with its own `ts` and `date`; 1,000 at most, the latest ones |
 | `"none"` | none of those that are more than a minute past |
 
-The log says what was left out. The work of each day that was missed matters
-here, so this timer would say `MISSED = "all"`. A poll and an `exec-source` take
-one turn, however many were missed.
+The log says what was left out. The work of each day matters here, so this
+timer says `MISSED = "all"`. A poll and an `exec-source` take one turn, however
+many were missed.
+
+## A turn that fails
+
+A poll has a turn that is not over when something in it failed, a system that
+does not answer for one, or when `file-poll` leaves a file that is not whole. It
+is taken again after one minute, then after twice as long each time, 30 minutes
+at most, until one goes through or the next time of `CRON` comes, which takes its
+place. The log says when, and a restart meanwhile takes it at once:
+
+```text
+[connector:orders] the turn of 2027-01-04 06:00 +01:00 is not over: it is taken again at 06:01
+```
+
+An `exec-source` is not run again, as its command may have done a part of its
+work. A timer has nothing to take again.
 
 ## A day again, by hand
 
@@ -100,10 +118,10 @@ nats pub vejas.orders.daily '{"date": "2027-01-04"}'
 
 ## A file that comes late
 
-`file-poll` takes a `CRON` too. A file that is still being written at a turn
-waits for the next one, which may be the day after, and the log names it. Look
-more often for as long as a late file may come, every five minutes from 06:00 to
-08:55:
+`file-poll` takes a `CRON` too. A file that is still being written at a turn is
+taken some minutes later, as [a turn that fails](#a-turn-that-fails) is. One that
+is not there yet is not waited for: look more often for as long as a late file
+may come, every five minutes from 06:00 to 08:55:
 
 ```vjs
 # connector: partner_files

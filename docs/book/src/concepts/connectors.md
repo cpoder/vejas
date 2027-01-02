@@ -49,6 +49,8 @@ the schedule holds over a new name too.
   endpoint of a poll has been asked, whatever it answered, the command of
   an `exec-source` has ended, `file-poll` has gone through its folder or
   failed to, or `sql-poll` has taken until nothing was left or a take failed.
+  With `CRON`, a poll that failed is taken again, as
+  [below](#at-the-times-of-a-calendar).
   A run that ends
   before that, a token endpoint that refuses for one, takes the turn again.
 - A clock set back puts the next turn one interval away at most.
@@ -79,8 +81,16 @@ day of the month, the month and the day of the week.
 - A turn that is past when the unit looks (it did not run, or the turn before
   took long) goes at once: one, however many there were. A timer's `MISSED`
   says `"all"` (each tick, 1,000 at most) or `"none"` instead of `"last"`.
+- A poll's turn in which something failed, or that left a file that is not
+  whole, is taken again after one minute, then after twice as long each time,
+  30 minutes at most, until one goes through or the calendar's next time comes.
+  The record does not move meanwhile, so a restart takes it at once. An
+  `exec-source` is not run again.
 - A record more than a day ahead of the clock is left aside, and the log says
-  so.
+  both times. It is kept, and holds again once the clock is less than a day
+  before it, unless a turn is over meanwhile.
+- When the bus does not answer at a start, the record is asked for again until it
+  does or a turn is over.
 
 A file is refused for its calendar when it is loaded, and when it is written
 through `vejas_write_flow`, `vejas_propose` or the panel. `vejas_write_flow` and

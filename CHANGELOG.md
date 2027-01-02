@@ -34,8 +34,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `oauth-poll`, `exec-source`, `file-poll` and `sql-poll` take `CRON`, five
   fields, with `TIMEZONE`, instead of `INTERVAL_SECS`. A timer's tick then has
   the `date` of its turn in the zone, and `MISSED` says what is done with turns
-  that were missed. `GET /topology` and the panel say the next turn. See the
-  guide "Work at given times".
+  that were missed. A poll's turn that fails is taken again within the hour.
+  `GET /topology` and the panel say the next turn. See the guide "Work at given
+  times".
 - **A PostgreSQL database from a flow** (ADR-0055). A service that declares
   `driver "sql-rpc"` runs the statements written in it, in one transaction, and
   a flow calls it with `invoke`: each `{name}` is bound as a value, and
