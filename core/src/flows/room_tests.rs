@@ -726,3 +726,21 @@ fn letters_that_wait_and_emits_that_wait_do_not_block_each_other() {
     until(30, "stored", || kit.out() == [5]);
     unit.stop();
 }
+
+/// An answer with no byte is an answer whatever its head says of a coding:
+/// the call is made once, and its message is done.
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_call_answered_204_in_a_coding_is_made_once() {
+    let kit = Kit::start();
+    let answer = b"HTTP/1.1 204 No Content\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n";
+    let (url, heads) = crate::connectors::served(answer.to_vec());
+    fs::create_dir_all(kit.root.join("services")).unwrap();
+    let service = format!("driver \"http-rpc\"\nMETHOD = \"POST\"\nURL = \"{url}\"\n");
+    fs::write(kit.root.join("services").join("close.vjs"), service).unwrap();
+    let unit = kit.flow("closes", "invoke close()\nemit \"vx.out.done\", {n: event.n}").start();
+    kit.publish("vx.s.closes", 1, "");
+    until(20, "the message is done", || kit.out() == [1]);
+    until(20, "the message is acked", || kit.consumer("flow:closes")["num_ack_pending"] == 0);
+    assert_eq!((heads.lock().unwrap().len(), kit.letters(), unit.hold()), (1, 0, None));
+}
