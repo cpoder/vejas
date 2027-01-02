@@ -75,6 +75,14 @@ the time it was last written in `modified`, and its content in `body`.
   begins with a dot. The files are those of the folder itself: a pattern that is
   empty or holds a `/` is refused. Letters count: `*.csv` does not take
   `ORDERS.CSV`.
+- A link, a pipe or a folder whose name the pattern takes is no file: it is left
+  where it is, and a link is not followed. The folders of `AFTER` and `FAILED`
+  are left aside. The log says such names when they appear or change, and the
+  connector's test counts them:
+
+  ```text
+  2 names that PATTERN takes are not files, and are left: "a.pdf" (a link), "old" (a folder)
+  ```
 - `INTERVAL_SECS` is the time between two turns, 60 seconds unless set.
 - The oldest file goes first, by the time it was last written.
 - A file goes whole in one message, so the message has to fit on the bus: about
@@ -151,6 +159,9 @@ there, and the connector says it:
 ```text
 "stock.csv" was published up to part 2, and the file is another one now: the rest of it is not published
 ```
+
+A file that was removed is said to be `gone now`. After a stop the line says
+`up to at least part 2`: the bus may have one part more than was written down.
 
 A change of its rights or of its times alone, as a `chmod` or a backup tool
 makes, is not another file: it is read again, and when it holds what it held
@@ -269,6 +280,12 @@ turn takes it, also when it has the size and the time of the first.
 For each file the connector publishes the message, then writes down on the bus
 that the file is taken, then puts the file away. A stop of the runtime or of the
 bus loses nothing: at the next turn the connector ends what it had begun.
+
+A power cut is no stop. What was put away in the last seconds before it can be
+back in the folder and come again, under the same id, which the bus drops for
+three minutes. A bus on the same machine loses what
+[What the bus keeps](../concepts/bus.md#what-the-bus-keeps) says it loses, and
+among it the message of a file that `AFTER = "delete"` has removed.
 
 One stop makes a file published a second time: the one that comes after the
 bus has the message and before it is written down. The second message has the

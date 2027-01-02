@@ -871,8 +871,9 @@ instance.
 When the holder loses its lease while it runs, it feeds nothing more,
 settles what it fed (its alerts and acks), takes its last snapshot, and
 stands by. Its consumer stays, so that the next holder reads where it got
-to; that holder deletes it. When it loses its lease as it starts, before it
-read anything, it deletes the consumer it made.
+to; that holder deletes it. A removal that gets no answer is asked again
+while the new holder runs, about once a minute. When a holder loses its lease
+as it starts, before it read anything, it deletes the consumer it made.
 
 When the lease bucket is deleted while no runtime holds the unit's key, the
 runtime that stands by says so on its log and makes the bucket again, then

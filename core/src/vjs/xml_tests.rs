@@ -156,6 +156,10 @@ fn a_hostile_text_stays_within_the_budget_of_a_run() {
         ("a text never closed", format!("<a><d>{long}")),
         ("a megabyte of empty items", format!("<a>{}</a>", "<b/>".repeat(mib / 4))),
         ("16 MiB of empty items", format!("<a>{}</a>", "<b/>".repeat(4 * mib - 8))),
+        ("a long address made anew, over 4,000 names", {
+            let names: String = (0..4_000).map(|i| format!(" p:a{i}=''")).collect();
+            format!("<a xmlns:p='&amp;{}'{names}/>", "u".repeat(mib / 4))
+        }),
         ("16 MiB of line ends", format!("<a>{}</a>", "\r".repeat(16 * mib - 16))),
     ] {
         let (ran, peak) = held(HOSTILE, json!({"text": text}));

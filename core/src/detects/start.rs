@@ -551,6 +551,8 @@ pub(super) struct Begun {
     /// The snapshot that the start tried: when it began and ended, and the
     /// size of what it stored.
     pub(super) tried: Option<(Instant, Instant, Option<usize>)>,
+    /// The consumers of former holders whose removal got no answer.
+    pub(super) left: Vec<String>,
 }
 
 /// Where a unit begins, before it makes or deletes anything on the bus.
@@ -634,14 +636,16 @@ pub(super) fn begin(
     // a holder that runs now, beside this one. A unit without state deletes
     // none, and one that dropped its `.from()`s no durable: another instance
     // may read it.
-    let others: Vec<String> = theirs
+    // each with whether a holding made it, whose name is never used again
+    let others: Vec<(String, bool)> = theirs
         .iter()
         .filter(|c| stateful && c.name != consumer && match consumes {
             true => holding.is_some() || c.holding.is_none(),
             false => holding.is_some() && c.holding.is_some(),
         })
-        .map(|c| c.name.clone())
+        .map(|c| (c.name.clone(), c.holding.is_some()))
         .collect();
+    let mut left = Vec::new();
     let mut read = Vec::new();
     if !consumes {
         if from.restored {
@@ -683,8 +687,13 @@ pub(super) fn begin(
             let _ = js.delete_consumer(&stream, &consumer);
             return Ok(None);
         }
-        for name in &others {
-            let _ = js.delete_consumer(&stream, name);
+        for (name, of_a_holding) in &others {
+            // Under a lease, that of a holding is asked again while the
+            // attempt runs ([`Left`]): a later removal takes nothing from
+            // anybody.
+            if js.remove_consumer(&stream, name).is_err() && *of_a_holding && lease.is_some() {
+                left.push(name.clone());
+            }
         }
     }
     // Where the consumer acked everything, as it starts. The messages
@@ -724,7 +733,7 @@ pub(super) fn begin(
     if new && stateful && consumes {
         durable::say_new(js, stream, &handle.spec.name, &consumer, filters, place.stand.seq + 1);
     }
-    Ok(Some(Begun { consumer, read, checked_on: Arc::new(AtomicU64::new(place.connection)), place, owes, tried }))
+    Ok(Some(Begun { consumer, read, checked_on: Arc::new(AtomicU64::new(place.connection)), place, owes, tried, left }))
 }
 
 /// The metadata of a unit's consumer: `own` is the name and the place of a

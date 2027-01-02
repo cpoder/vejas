@@ -16,9 +16,9 @@ use crate::tool_run::{self, check_tool, Checked, Tool};
 use crate::{cluster, connectors, emit_proposal_event, expire_with, now_secs, open_queue, refused_expired, reject, Refused};
 
 /// Why a pending action expires when its tool is not the one it was asked on.
-const CHANGED: &str = "the code of the tool changed since: it has to be asked again";
+const CHANGED: &str = "the code of the tool, or a value of its environment, changed since: it has to be asked again";
 /// The same while the instances of a cluster may differ.
-const THERE: &str = "the files of the tool here are not those the action was asked on";
+const THERE: &str = "the files of the tool here, or the values of its environment, are not those the action was asked on";
 
 /// The actions this instance stored, with the time each waits until: it
 /// expires them then, where the sweep may come much later.
@@ -144,7 +144,8 @@ pub(crate) fn expire_due() {
     }
 }
 
-/// The tool of the record, when its files here are those it was asked on.
+/// The tool of the record, when its files here, and the values of the
+/// environment they read, are those it was asked on.
 fn unchanged(root: &Path, record: &Value) -> Option<Checked> {
     match check_tool(root, record["payload"]["file"].as_str()?) {
         Ok(Tool::Acts(_, tool)) if record["baseline"] == tool.snapshot.sha().as_str() => Some(tool),

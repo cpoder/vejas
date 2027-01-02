@@ -67,6 +67,11 @@ fn every_reason_is_said_at_once_with_its_place_and_no_value() {
         ]
     );
     assert_eq!(reasons(&json!({"a": "string"}), &json!({"a": null})), ["a: null, and a text is expected"]);
+    let whole = json!({"a": 5.0, "b": u64::MAX, "c": 1.2345678901234568e22});
+    assert_eq!(
+        reasons(&json!({"a": "integer", "b": "integer", "c": "integer"}), &whole),
+        ["c: a number of more digits than are kept, and an integer is expected"]
+    );
     assert_eq!(reasons(&json!({"a": "string"}), &json!({})), ["a: missing"]);
     assert_eq!(reasons(&json!({"a": "string"}), &Value::Null), ["null, and a document is expected"]);
     assert_eq!(reasons(&json!(["string"]), &json!({})), ["a document, and a list is expected"]);

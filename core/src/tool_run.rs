@@ -9,6 +9,7 @@ use serde_json::{json, Map, Value};
 
 use crate::api::{now_millis, API_RUN_TIME};
 use crate::canary::envelope_given;
+use crate::configured;
 use crate::files::{guard_path, relative_to};
 use crate::flows::{invoke_span, received_attr};
 use crate::tool_reach::{self, reach, Reach};
@@ -48,9 +49,13 @@ pub(crate) struct Checked {
 /// Read the sources of the tool of `file` once, and judge them.
 pub(crate) fn check_tool(root: &Path, file: &str) -> Result<Tool, String> {
     let path = guard_path(root, file).ok_or("path not allowed")?;
-    let flow = versions::running(root, &path)?;
-    let prog = flow.prog.clone().map_err(|e| format!("this tool does not start: {e}"))?;
-    let (snapshot, verdict) = reach(root, &path, &flow.src);
+    // one table for all of it, whatever is read again meanwhile
+    let (flow, prog, snapshot, verdict) = configured::under(&configured::current(), || {
+        let flow = versions::running(root, &path)?;
+        let prog = flow.prog.clone().map_err(|e| format!("this tool does not start: {e}"))?;
+        let (snapshot, verdict) = reach(root, &path, &flow.src);
+        Ok::<_, String>((flow, prog, snapshot, verdict))
+    })?;
     let checked = Checked {
         unit: flow_proc_name(root, &path),
         version: versions::hash_content(&flow.src),
@@ -144,7 +149,8 @@ impl Checked {
         engine.trace_under(traced.then_some(hop));
         engine.carry(Some(hop.context()));
         engine.record_steps(record::on());
-        let out = run(&self.prog, &mut engine);
+        // the services are read during the run, with the values that were judged
+        let out = self.snapshot.under(|| run(&self.prog, &mut engine));
         let received = engine.received_read();
         for span in engine.take_spans() {
             metrics::span(invoke_span(&self.unit, span));

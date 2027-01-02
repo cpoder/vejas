@@ -92,6 +92,8 @@ Without a model, `read_csv(text)` takes every column, and every value is a text.
   `replace(text, "\r", "\n")` makes such a file readable.
 - **Other columns.** A column that the model does not name is left out, like
   `note` above. A column that the model names must be in the file.
+- **No row.** An empty text, which has no line of names either, and a null give
+  `[]`.
 
 ## Writing a CSV
 
@@ -121,10 +123,12 @@ flow answers it with `respond 200, text, {type: "text/csv"}`. For another
 encoding, give the text to `encode` and send the base64 with `BODY = "base64"`,
 as [above](#writing-bytes-in-an-encoding).
 
-A null or a missing value is an empty field. `write_csv` refuses a key of a row
-that the model does not have, since a misspelled name would leave its column
-empty. It also refuses a value that its column would not read back, such as the
-text `12,50` in a `"number"` column.
+A null or a missing value is an empty field, and a null list is one without
+rows, as in a `for`. `write_csv` refuses a key of a row that the model does not
+have, since a misspelled name would leave its column empty. It also refuses a
+value that its column would not read back, such as the text `12,50` in a
+`"number"` column. A number without decimals is written without a point in an
+`"integer"` column: `12.0` is `12`.
 
 A field that begins with `=`, `+`, `-` or `@` is a formula for a spreadsheet.
 `write_csv` writes the text as it is. When a text comes from outside, do not put
@@ -228,7 +232,8 @@ emit vx.erp.order {"id":"A-1","lines":2,"note":null}
 - **Namespaces.** A name without a prefix is taken whatever its namespace, as
   `order` takes `po:order` above. To ask for one namespace, say its address:
   `"s:Envelope"` with `"@xmlns:s": "http://…"` in the same element or one above
-  is that element of that address, whatever prefix the sender chose.
+  is that element of that address, whatever prefix the sender chose. Of the
+  attributes `id` and `s:id` of one element, `"@id"` is the first.
 - **Nil.** An element with `xsi:nil="true"` is null.
 - **Several roots.** When a document can be one of several, the model says them
   all, as in `{order: {…}, error: {…}}`: the ones that it is not are null.

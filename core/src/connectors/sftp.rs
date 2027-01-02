@@ -85,6 +85,8 @@ fn seen(said: Attributes) -> Option<Seen> {
         0 => return None,
         0o100_000 => Entry::File,
         0o040_000 => Entry::Folder,
+        0o120_000 => Entry::Link,
+        0o010_000 => Entry::Pipe,
         _ => Entry::Other,
     };
     Some(Seen { entry, size: said.size?, modified: i64::from(said.modified?) * 1_000_000_000, changed: 0, ino: 0 })

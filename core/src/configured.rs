@@ -31,7 +31,7 @@ pub(crate) enum Origin {
 }
 
 /// Why the chosen file gives nothing.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Unread {
     /// It is not there.
     Absent,
@@ -39,8 +39,21 @@ enum Unread {
     Broken(String),
 }
 
+/// `value` with the keys of its objects in their order.
+pub(crate) fn in_order(value: &Value) -> Value {
+    match value {
+        Value::Object(document) => {
+            let mut keys: Vec<&String> = document.keys().collect();
+            keys.sort_unstable();
+            Value::Object(keys.into_iter().map(|key| (key.clone(), in_order(&document[key]))).collect())
+        }
+        Value::Array(items) => Value::Array(items.iter().map(in_order).collect()),
+        value => value.clone(),
+    }
+}
+
 /// The values of one environment, as its file and the variables give them.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Table {
     name: String,
     /// `VEJAS_ENVIRONMENT` names it: its file has to be there.
@@ -381,17 +394,6 @@ impl Table {
     /// The first eight characters of a SHA-256 of what the table gives: the
     /// file's document with its keys in order, then the variables by name.
     fn digest(&self) -> String {
-        fn in_order(value: &Value) -> Value {
-            match value {
-                Value::Object(document) => {
-                    let mut keys: Vec<&String> = document.keys().collect();
-                    keys.sort_unstable();
-                    Value::Object(keys.into_iter().map(|key| (key.clone(), in_order(&document[key]))).collect())
-                }
-                Value::Array(items) => Value::Array(items.iter().map(in_order).collect()),
-                value => value.clone(),
-            }
-        }
         let document = in_order(&Value::Object(self.document.clone().unwrap_or_default()));
         let given = serde_json::to_vec(&(document, &self.variables)).unwrap_or_default();
         let sum = ring::digest::digest(&ring::digest::SHA256, &given);
