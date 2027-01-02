@@ -2,7 +2,8 @@
 //! their table and gives them, each one is published, and the transaction is
 //! committed once the bus has every one: no row is taken without its message.
 //! What fails on the way undoes the take, and its rows come again with a later
-//! one, under the ids that they were published under ([`super::take`]).
+//! one, under the ids that they were published under ([`super::take`]). One that
+//! has changed since is offered under its former ids first.
 //!
 //! The server has one take of a unit at a time ([`alone`]). When one begins,
 //! the rows of any other are back in the table or gone from it, those of a
@@ -451,7 +452,7 @@ impl<'a> Poll<'a> {
 
     fn let_go(&self, gone: usize) {
         if gone > 0 {
-            self.say(&format!("{gone} rows of takes that were undone are past those whose ids are kept: they may come twice under two ids"));
+            self.say(&format!("{gone} ids of rows of takes that were undone are past those that are kept: such a row may come twice under two ids, and a former state of it may come after its last one"));
         }
     }
 
@@ -495,7 +496,7 @@ impl<'a> Poll<'a> {
         self.let_go(gone);
         self.record = next;
         // its commit has not left: it is undone, whoever hears of it
-        if let Err(why) = self.publish_each(&messages, time) {
+        if let Err(why) = self.publish_rows(&mut messages, time) {
             self.undone();
             return Err(why.into());
         }
@@ -534,14 +535,15 @@ impl<'a> Poll<'a> {
     /// A take gave no row. All that was in the table was seen, and nothing is
     /// owed any more.
     fn nothing(&mut self, time: Time) -> Result<(), String> {
-        // an equal row that comes later is another one
-        self.record.rows.clear();
-        if self.record.owes() {
-            let mut settled = self.record.settled();
-            let (record, _) = settled.written(self.room())?;
+        let mut settled = self.record.settled();
+        if self.record.settles(&settled) {
+            let (record, gone) = settled.written(self.room())?;
             self.kept.write(&record, time.rest()).map_err(|why| format!("the bus does not keep that nothing is left: {why}"))?;
+            self.let_go(gone);
             self.record = settled;
         }
+        // an equal row that comes later is another one
+        self.record.rows.clear();
         Ok(())
     }
 
@@ -573,40 +575,82 @@ impl<'a> Poll<'a> {
         format!("row {} of the take{}", at + 1, key.unwrap_or_default())
     }
 
-    /// Publishes the rows in their order. An error when the bus has not said,
-    /// in the time of the take, that it has every one of them.
-    fn publish_each(&self, messages: &[Message], time: Time) -> Result<(), String> {
-        for (turn, messages) in messages.chunks(AT_ONCE).enumerate() {
+    /// Publishes the rows of the take, which the record has. One whose key has
+    /// former ids is offered under them first, the oldest first, until the bus
+    /// stores it: a message that was sent under that id, and comes later, is
+    /// then dropped. The others leave in their order, under their own ids.
+    fn publish_rows(&self, messages: &mut [Message], time: Time) -> Result<(), String> {
+        let place = &self.source.ctx.place;
+        let former = self.record.former(place);
+        if former.is_empty() {
+            return self.publish_each(messages, 0..messages.len(), false, false, time).map(drop);
+        }
+        let mut stored = vec![false; messages.len()];
+        let mut offered: Vec<usize> = (0..messages.len()).filter(|&at| former.contains_key(&messages[at].which)).collect();
+        let mut round = 0;
+        while !offered.is_empty() {
+            for &at in &offered {
+                messages[at].envelope.id = Some(former[&messages[at].which][round].clone());
+            }
+            let dropped = self.publish_each(messages, offered.iter().copied(), true, round > 0, time)?;
+            offered.iter().for_each(|&at| stored[at] = true);
+            dropped.iter().for_each(|&at| stored[at] = false);
+            round += 1;
+            offered = dropped;
+            offered.retain(|&at| round < former[&messages[at].which].len());
+        }
+        for (message, row) in messages.iter_mut().zip(&self.record.rows).filter(|(message, _)| former.contains_key(&message.which)) {
+            message.envelope.id = Some(row.id(place));
+        }
+        let left = (0..messages.len()).filter(|&at| !stored[at]);
+        self.publish_each(messages, left, false, round > 0, time).map(drop)
+    }
+
+    /// Publishes these rows of the take, in this order, and returns those that
+    /// the bus has dropped for duplicates. `under_former` says that their ids
+    /// are former ones, and `begun` that rows of the take have left before. An
+    /// error when the bus has not said, in the time of the take, that it has
+    /// every one of them.
+    fn publish_each(&self, messages: &[Message], rows: impl Iterator<Item = usize>, under_former: bool, begun: bool, time: Time) -> Result<Vec<usize>, String> {
+        let mut rows = rows.peekable();
+        let (mut duplicates, mut begun) = (Vec::new(), begun);
+        while rows.peek().is_some() {
             if !self.source.ctx.alive() {
                 return Err("the unit is to stop".into());
             }
-            let left = time.left().ok_or(match turn {
-                0 => "TIMEOUT_MS has passed before the first of its rows could be published",
-                _ => "the bus does not take its rows within TIMEOUT_MS",
+            let left = time.left().ok_or(match begun {
+                false => "TIMEOUT_MS has passed before the first of its rows could be published",
+                true => "the bus does not take its rows within TIMEOUT_MS",
             })?;
-            let which = |at: usize| self.which(turn * AT_ONCE + at, &messages[at]);
+            begun = true;
+            let which = |at: usize| self.which(at, &messages[at]);
             let mut batch = self.bus.batch_of_a_source();
             batch.wait_at_most(Duration::from_millis(left));
-            let (start, mut hops) = (now_nanos(), Vec::with_capacity(messages.len()));
-            for (at, message) in messages.iter().enumerate() {
-                let hop = trace::Hop::begin(None);
+            let (start, mut sent) = (now_nanos(), Vec::new());
+            for at in rows.by_ref().take(AT_ONCE) {
+                let (message, hop) = (&messages[at], trace::Hop::begin(None));
                 let held = batch.publish_with(&self.subject, message.payload.clone(), &hop.context(), &message.envelope);
                 held.map_err(|why| format!("{} cannot be published: {why}", which(at)))?;
-                hops.push(hop);
+                sent.push((at, hop));
             }
             let answered = batch.confirm_answered().map_err(|why| format!("the bus has not confirmed its rows: {why}"))?;
             let mut refused = answered.refused.into_iter().map(|refused| (refused.index, refused.error)).collect::<Vec<_>>();
             refused.sort_unstable();
-            for (at, (message, hop)) in messages.iter().zip(&hops).enumerate() {
-                if refused.iter().all(|(refused, _)| *refused != at) {
-                    self.hop(message, hop, start);
+            let mut dropped = answered.duplicates;
+            dropped.sort_unstable();
+            for (turn, (at, hop)) in sent.iter().enumerate() {
+                let taken = refused.iter().all(|(refused, _)| *refused != turn);
+                // under a former id, a duplicate is another state of the row
+                if taken && !(under_former && dropped.binary_search(&turn).is_ok()) {
+                    self.hop(&messages[*at], hop, start);
                 }
             }
-            if let Some((at, why)) = refused.first() {
-                return Err(format!("{} is refused by the bus, and the take is undone: {why}", which(*at)));
+            if let Some((turn, why)) = refused.first() {
+                return Err(format!("{} is refused by the bus, and the take is undone: {why}", which(sent[*turn].0)));
             }
+            duplicates.extend(dropped.into_iter().map(|turn| sent[turn].0));
         }
-        Ok(())
+        Ok(duplicates)
     }
 
     /// The hop of a row that the bus has, whatever becomes of its take.

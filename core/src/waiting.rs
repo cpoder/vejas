@@ -219,6 +219,11 @@ struct Looks {
     /// By consumer, those that are not given what the stream has for them.
     unfed: BTreeMap<String, Unfed>,
     units: BTreeMap<String, Unit>,
+    /// The consumers that the list of this look lacks, as those that elect a
+    /// leader: what was kept of them is kept.
+    missing: HashSet<String>,
+    /// The unit of each consumer, as it was last read.
+    unit_of: BTreeMap<String, String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -291,11 +296,14 @@ impl Looks {
         }
         // a consumer that is gone is no longer waited for
         for (consumer, gone) in was {
-            if gone.starved {
+            if self.missing.contains(&consumer) {
+                self.unfed.insert(consumer, gone);
+            } else if gone.starved {
                 events.push(Event::Fed { unit: gone.unit, consumer });
             }
         }
-        self.nothing_to.retain(|name, _| read.iter().any(|consumer| &consumer.name == name));
+        let missing = &self.missing;
+        self.nothing_to.retain(|name, _| missing.contains(name) || read.iter().any(|consumer| &consumer.name == name));
         events
     }
 
@@ -354,15 +362,23 @@ impl Looks {
             (self.last_seq, self.nothing_to) = (None, BTreeMap::new());
             self.created = stream.created;
         }
-        let before = std::mem::take(&mut self.undelivered);
-        self.units.values_mut().for_each(|unit| (unit.since, unit.messages) = (None, 0));
+        let mut before = std::mem::take(&mut self.undelivered);
+        // a unit that has a consumer missing is not judged by the others alone
+        let blind: std::collections::BTreeSet<String> = self.missing.iter().filter_map(|name| self.unit_of.get(name)).cloned().collect();
+        let missing = &self.missing;
+        self.unit_of.retain(|name, _| missing.contains(name));
+        self.unit_of.extend(read.iter().map(|consumer| (consumer.name.clone(), consumer.unit.clone())));
+        let judged = self.units.iter_mut().filter(|(name, _)| !blind.contains(*name));
+        judged.for_each(|(_, unit)| (unit.since, unit.messages) = (None, 0));
         let mut held: HashSet<&str> = HashSet::new();
         // one loss a look for a unit, whatever says it
         let mut lost: BTreeMap<&str, Loss> = BTreeMap::new();
         for consumer in read {
             let unit = self.units.entry(consumer.unit.clone()).or_default();
-            unit.since = unit.since.into_iter().chain(consumer.since).min();
-            unit.messages = unit.messages.saturating_add(consumer.waiting);
+            if !blind.contains(&consumer.unit) {
+                unit.since = unit.since.into_iter().chain(consumer.since).min();
+                unit.messages = unit.messages.saturating_add(consumer.waiting);
+            }
             if consumer.held {
                 held.insert(&consumer.unit);
             }
@@ -391,6 +407,11 @@ impl Looks {
                 self.undelivered.insert(consumer.name.clone(), waited);
             }
         }
+        for name in &self.missing {
+            if let Some(was) = before.remove(name) {
+                self.undelivered.insert(name.clone(), was);
+            }
+        }
         for (name, loss) in lost {
             let Some(unit) = self.units.get_mut(name) else { continue };
             unit.let_go = Some(loss);
@@ -398,11 +419,25 @@ impl Looks {
             unit.unsaid = Some(unit.unsaid.map_or(loss, |unsaid| unsaid.and(loss)));
             unit.saw = Some(at);
         }
-        self.units.retain(|name, unit| unit.looks_that_saw > 0 || read.iter().any(|c| &c.unit == name));
+        self.units.retain(|name, unit| unit.looks_that_saw > 0 || blind.contains(name) || read.iter().any(|c| &c.unit == name));
         let fed = self.feeds(stream.last_seq, read, at);
         let half = i64::try_from(stream.max_age.as_nanos() / 2).unwrap_or(i64::MAX);
         let mut events = Vec::new();
         for (name, unit) in &mut self.units {
+            // at once, every ten minutes while it goes on, and once it is over
+            let over = unit.saw.is_none_or(|saw| at.saturating_duration_since(saw) >= OVER_AFTER);
+            if over || unit.said.is_none_or(|said| at.saturating_duration_since(said) >= SAY_EVERY) {
+                if let Some(loss) = unit.unsaid.take() {
+                    events.push(Event::LetGo { unit: name.clone(), loss });
+                    unit.said = Some(at);
+                }
+            }
+            if over {
+                unit.said = None;
+            }
+            if blind.contains(name) {
+                continue;
+            }
             let long = unit.since.filter(|&since| half > 0 && now.saturating_sub(since) > half);
             if let Some(since) = long.filter(|_| !unit.long) {
                 events.push(Event::Waiting { unit: name.clone(), since });
@@ -418,17 +453,6 @@ impl Looks {
             if let Some(since) = unit.since.filter(|_| late && grows && !unit.behind && !held.contains(name.as_str())) {
                 events.push(Event::Behind { unit: name.clone(), since, messages: unit.messages });
                 unit.behind = true;
-            }
-            // at once, every ten minutes while it goes on, and once it is over
-            let over = unit.saw.is_none_or(|saw| at.saturating_duration_since(saw) >= OVER_AFTER);
-            if over || unit.said.is_none_or(|said| at.saturating_duration_since(said) >= SAY_EVERY) {
-                if let Some(loss) = unit.unsaid.take() {
-                    events.push(Event::LetGo { unit: name.clone(), loss });
-                    unit.said = Some(at);
-                }
-            }
-            if over {
-                unit.said = None;
             }
         }
         // after what is said of a unit that is behind: a starved one is said of
@@ -566,8 +590,8 @@ fn read(
     due: &Due,
     to_ask: &ToAsk,
     limited: bool,
-) -> Result<(Vec<Consumer>, Asked), String> {
-    let all = js.consumers(stream)?;
+) -> Result<(Vec<Consumer>, Asked, Vec<String>), String> {
+    let bus::ConsumerList { consumers: all, missing } = js.consumers(stream)?;
     let units: Vec<(String, String)> = registry
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -655,7 +679,7 @@ fn read(
         let held = health::held(&unit);
         read.push(Consumer { name, unit, given, since, undelivered, made, first_given, pending, number, filters: own, copies, came_after, last, waiting, held, leader, ahead });
     }
-    Ok((read, asks))
+    Ok((read, asks, missing))
 }
 
 /// The key of a starved consumer's trouble, in its unit's health.
@@ -876,7 +900,7 @@ impl Watch {
         // not under the lock while the bus answers
         let due = seen().as_ref().filter(|_| limited).map(|looks| looks.gone_past(&state)).unwrap_or_default();
         let to_ask = seen().as_ref().map(Looks::to_ask).unwrap_or_default();
-        let Ok((consumers, asks)) = read(js, stream, registry, &mut self.asked, &due, &to_ask, limited) else { return };
+        let Ok((consumers, mut asks, missing)) = read(js, stream, registry, &mut self.asked, &due, &to_ask, limited) else { return };
         // read again: past all that waited for what was read
         let after = if limited { js.stream_fill(stream).ok().flatten().map(|fill| fill.state) } else { None };
         if let Some(after) = &after {
@@ -886,12 +910,14 @@ impl Watch {
         if after.is_none() && limited {
             return;
         }
+        asks.extend(missing.iter().filter_map(|name| self.asked.remove_entry(name)));
         self.asked = asks;
         let after = after.as_ref().unwrap_or(&state);
         self.looked = counted.then_some(after.last_seq);
         let mut seen = seen();
         let looks = seen.get_or_insert_with(Looks::default);
         (looks.limited, looks.behind_after) = (limited, self.behind_after);
+        looks.missing = missing.into_iter().collect();
         let events = looks.look(&state, after, &consumers, now, Instant::now());
         // said again at each look: a run of the unit that starts clears it
         for (consumer, unfed) in looks.unfed.iter().filter(|(_, unfed)| unfed.starved) {
@@ -1471,6 +1497,25 @@ mod tests {
 
     fn fed() -> Event {
         Event::Fed { unit: "flow:a".into(), consumer: "flow_a".into() }
+    }
+
+    #[test]
+    fn what_was_kept_of_a_consumer_that_the_list_lacks_is_kept() {
+        let (mut looks, at) = (Looks::default(), Instant::now());
+        let mut waits = idle(8, holds(9));
+        (waits[0].since, waits[0].waiting, waits[0].undelivered) = (Some(9 * S), 4, Some((9, 9 * S)));
+        fed_at(&mut looks, 10, &waits, at, 0);
+        fed_at(&mut looks, 12, &waits, at, 30);
+        assert_eq!(fed_at(&mut looks, 14, &waits, at, 35), [starved(9)]);
+        looks.missing = HashSet::from(["flow_a".to_string()]);
+        assert_eq!(fed_at(&mut looks, 14, &[], at, 40), [], "it is not gone");
+        assert_eq!((looks.units["flow:a"].since, looks.units["flow:a"].messages), (Some(9 * S), 4));
+        assert!(looks.to_ask().starved.contains("flow_a"));
+        assert_eq!(looks.undelivered["flow_a"].seq, 9);
+        looks.missing.clear();
+        assert_eq!(fed_at(&mut looks, 14, &waits, at, 45), [], "starved as before, and not asked again");
+        assert_eq!(fed_at(&mut looks, 14, &[], at, 50), [fed()], "one that is gone");
+        assert!(looks.undelivered.is_empty() && !looks.units.contains_key("flow:a"));
     }
 
     #[test]

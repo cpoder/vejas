@@ -84,8 +84,10 @@ impl<'a> Desk for History<'a> {
     }
     fn audit(&self, record: &Value) -> Result<(), String> {
         self.meanwhile();
-        if record.get("outcome").is_some() {
+        if record.get("outcome").is_some() && record.get("again").is_none() {
             self.met.set(0);
+        }
+        if record.get("outcome").is_some() {
             // in some, the bus is lost once the action is made
             if self.seed % 8 == 0 {
                 self.faults.set(95);

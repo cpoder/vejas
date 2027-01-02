@@ -1596,7 +1596,7 @@ mod live {
         // and back: the first goes on where it was
         let (_, again, _sub) = ctx.pull("vx.a").unwrap();
         assert_eq!(again, first);
-        assert_eq!(js.consumers("VEJAS").unwrap().len(), 2);
+        assert_eq!(js.consumers("VEJAS").unwrap().consumers.len(), 2);
     }
 
     // A consumer that cannot be made: the error says why.

@@ -79,7 +79,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `driver "sql-poll"` runs one statement that takes rows out of their table and
   returns them (`delete … returning`, or an `update` that marks them), publishes
   each one, and commits once the bus has them all. A row whose take is undone
-  comes again under the same id. `KEY_FIELD` and `TIME_FIELD` give the key and
+  comes again under the same id; one that changed since is offered under its
+  former ids first, so that a message that comes late is dropped. `KEY_FIELD` and `TIME_FIELD` give the key and
   the time of the messages. See the guide "Rows of a table into messages".
 - **A Helm chart** (ADR-0057), in `deploy/helm/vejas`. It runs instances of the
   runtime on a Kubernetes cluster, against a NATS server installed on its own:
@@ -350,6 +351,15 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **A watch of a shared unit's keys that gives nothing is opened again**: when
   an instance does not see its own member key for a lease's length, it says so
   and watches anew. The parts it holds stay with it.
+- **A start in a cluster waits for the whole list of the consumers.** A
+  consumer that elects its leader does not answer the list for some seconds. A
+  start or a replay that decides on that consumer asks again for ten seconds,
+  then fails with `the consumers of <stream> cannot be listed whole: <name> does
+  not answer` and is tried again. `POST /units/start` answers 503 with that
+  line, and the looks at what waits keep what they knew of the consumer.
+- **A rule of timers alone that is edited to read a subject is new on the
+  bus**: it reads what is published from that load on, says on its log how many
+  older messages are there, and `POST /units/start` gives them.
 - **A unit that the bus gives nothing** is seen, said and healed. In a cluster,
   a server that has stopped following the stream could go on leading a unit's
   consumer, which then said that it had nothing to give. The looks at what
@@ -364,6 +374,14 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `503 not ready: the bus has no leader`, once the JetStream API has given no
   good answer for 10 s. Without `$JS.API.INFO` in a NATS user's list of
   permissions, `/readyz` does not see that a machine is cut from the others.
+- **A holder reads the date of its lease itself**, so that it stops at its
+  deadline also while its log takes no line.
+- **A stand-by whose take of a lease the bus refuses says it** (a full store, a
+  limit on the bucket, no leader): a line once it has lasted the lease's time,
+  and the unit is `failing` in `/topology` and the metrics until the key is
+  written again.
+- **A source that started without its lease takes it once the bus answers**,
+  when no cluster is declared, and stops if another instance holds the key.
 - **A message counts as stored once its stream has given it a sequence.** An
   answer "duplicate" with no sequence, which a cluster can give while the first
   copy is being stored, is read as "duplicate message id is in process"
@@ -406,6 +424,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   stays, and the answer says to replay it again in a moment.
 - `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
   says when the broker has no session for it.
+- **A `kafka-in` partition held at a record** sends that record again at each
+  try, and not the ones behind it that the stream has stored.
+- **A `kafka-in` unit on a bus that came back empty** goes on where it was under
+  `START=latest`, whoever made the buckets again, and says the event
+  `offsets_lost`: it knows what it kept on the bus by the record of its first
+  start, which it looks at every 30 s.
 - A run of a rule whose alerts the bus did not confirm counts in
   `vejas_events_processed_total{result="error"}`, and `GET /drivers` and the
   tool `vejas_drivers` list `http-rpc`.
@@ -417,6 +441,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **The start refuses a `VEJAS_SUBJECT_ROOT` that cannot begin a subject**
   (white space, `*`, `>`, an empty token, a `$` at its beginning) and says why.
   A root of several tokens, such as `acme.prod`, is taken.
+- **Over `amqps://` the whole of a message leaves at once**, whatever its size
+  and the room of the socket: the end of a large one waits for no other word
+  between the bridge and the broker.
 - **The MQ and RabbitMQ bridges refuse their own numbers at the start**:
   `VEJAS_AMQP_WAIT_SECS`, `VEJAS_MQ_WAIT_SECS` and, for RabbitMQ,
   `VEJAS_STOP_SECS` take what the page of the variables says, and any other

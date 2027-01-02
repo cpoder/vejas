@@ -122,11 +122,12 @@ pub(super) enum Place {
 
 /// A commit of this log, or without a name, is gone on from. One of a topic
 /// made again since starts at the earliest record, whatever START says; one
-/// of another cluster is a first start on this one, as `first` has it.
-pub(super) fn place(commit: &Commit, log: &Log, part: u32, first: &FirstStart) -> Place {
+/// of another cluster is a first start on this one, as `first` has it. With no
+/// commit, a partition starts where the run `was` on it, if it says.
+pub(super) fn place(commit: &Commit, log: &Log, part: u32, first: &FirstStart, was: Option<i64>) -> Place {
     let (start, committed) = match commit {
         Commit::Unreadable(value) => return Place::Held(value.clone()),
-        Commit::None => (start(None, part, first), None),
+        Commit::None => (start(was, part, first), None),
         Commit::At(at, named) => match named.as_ref().and_then(|named| named.other(log)) {
             Some(Other::Topic) => (Start::Earliest, None),
             Some(Other::Cluster) => (start(None, part, first), None),
@@ -212,13 +213,26 @@ mod tests {
         assert_eq!(commit_of(Some((b"7", Some("c/")))), Commit::At(7, Some(log("c", None))));
     }
 
+    // A run that knew where it was on a partition starts it there when no
+    // commit says otherwise, on a partition added since the first start too.
+    #[test]
+    fn a_partition_with_no_commit_starts_where_the_run_was() {
+        let now = log("c", Some(A));
+        let first = FirstStart { parts: 2, latest: [(0, 40)].into() };
+        let from = |start, committed| Place::From { start, committed };
+        assert_eq!(place(&Commit::None, &now, 0, &first, Some(55)), from(Start::At(55), None));
+        assert_eq!(place(&Commit::None, &now, 2, &first, Some(9)), from(Start::At(9), None));
+        assert_eq!(place(&Commit::At(12, None), &now, 0, &first, Some(55)), from(Start::At(12), None));
+        assert_eq!(place(&Commit::At(12, Some(log("c", Some(B)))), &now, 0, &first, Some(55)), from(Start::Earliest, None));
+    }
+
     // Each commit against the log in front, under START=latest, whose record
     // of the first start holds offset 40.
     #[test]
     fn a_partition_starts_by_the_log_its_commit_names() {
         let now = log("c", Some(A));
         let first = FirstStart { parts: 2, latest: [(0, 40), (1, 7)].into() };
-        let at = |commit: Commit| place(&commit, &now, 0, &first);
+        let at = |commit: Commit| place(&commit, &now, 0, &first, None);
         let from = |start, committed| Place::From { start, committed };
         assert_eq!(at(Commit::None), from(Start::At(40), None));
         // of this log: on at its number
@@ -228,12 +242,12 @@ mod tests {
         assert_eq!(at(Commit::At(12, Some(log("c", None)))), from(Start::At(12), None));
         // a broker that says less than the commit: it stands as it is
         let less = log("c", None);
-        assert_eq!(place(&Commit::At(12, Some(now.clone())), &less, 0, &first), from(Start::At(12), Some(12)));
+        assert_eq!(place(&Commit::At(12, Some(now.clone())), &less, 0, &first, None), from(Start::At(12), Some(12)));
         // a topic made again: its earliest, whatever START says
         assert_eq!(at(Commit::At(12, Some(log("c", Some(B))))), from(Start::Earliest, None));
         // another cluster: a first start on it, by START
         assert_eq!(at(Commit::At(12, Some(log("d", Some(B))))), from(Start::At(40), None));
-        assert_eq!(place(&Commit::At(12, Some(log("d", None))), &now, 5, &first), from(Start::Earliest, None));
+        assert_eq!(place(&Commit::At(12, Some(log("d", None))), &now, 5, &first, None), from(Start::Earliest, None));
         // no offset: held, whatever the log
         assert_eq!(at(Commit::Unreadable("5,".into())), Place::Held("5,".into()));
     }
