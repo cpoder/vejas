@@ -130,6 +130,55 @@ A field that begins with `=`, `+`, `-` or `@` is a formula for a spreadsheet.
 `write_csv` writes the text as it is. When a text comes from outside, do not put
 it at the start of a field that a person opens in a spreadsheet.
 
+## Signing a request
+
+A partner checks a request by a signature of its body. The flow makes the text
+that is sent, signs that very text with a key from `secret()`, and sets the
+signature as a header of the message.
+
+```json
+{"id": "A-1", "total": 12.5}
+```
+
+```vjs
+# flow: sign_order
+source "vx.shop.signed"
+
+body = str({order: id, total: total})
+signature = hmac(body, secret("partner/signing-key"), "sha256")
+
+emit "vx.partner.orders", body, {headers: {"X-Signature": signature}}
+```
+
+```text
+emit vx.partner.orders "{\"order\":\"A-1\",\"total\":12.5}" {"headers":{"X-Signature":"27c76db6c8890e1e6e2fff37cea78fc0006c474a428d45d5f04bad4cf52baeba"}}
+```
+
+The sink posts the characters of that text, so the partner computes the same
+signature from what it receives:
+
+```vjs
+# connector: partner_out
+driver "http-out"
+URL = "https://erp.example/signed"
+SUBJECT = "vx.partner.orders"
+HEADERS = {"Content-Type": "application/json"}
+FORWARD_HEADERS = "X-Signature"
+BODY = "text"
+```
+
+The name of that header reads as a credential's, so the sink sends it only
+because `FORWARD_HEADERS` names it.
+
+What is printed above was made with the key `k3y-of-the-example`. A run that is
+only shown, such as a preview, signs with the name of the secret in place of its
+value, so its signature is another one.
+
+The bytes that a partner signs or digests are those of a text in UTF-8.
+`{from: "base64"}` takes the bytes that a base64 holds, and `{key: "base64"}` a
+key that is given as base64. `uuid(envelope.id)` is an id that the same message
+gets again when it comes back; there is no random one, which would differ then.
+
 ## Reading an XML
 
 A shop sends an order as an XML. `read_xml` takes the text and a model: the

@@ -1,0 +1,727 @@
+{"fn": "matches", "args": [" abc\n", "[0-9]+"], "want": false}
+{"fn": "matches", "args": [".😀HIGH122026-01-02 ", "^INV-[0-9]+$"], "want": false}
+{"fn": "matches", "args": ["Urgent$<a@b>\t<a@b>FRabccabb<a@b>czoé=", "^INV"], "want": false}
+{"fn": "matches", "args": ["joaaab<a@b>😀", "[0-9]$"], "want": false}
+{"fn": "matches", "args": ["jo;+baaab😀😀2026-01😀", "\\s+"], "want": false}
+{"fn": "matches", "args": ["", "\\d{4}-\\d{2}-\\d{2}"], "want": false}
+{"fn": "matches", "args": ["😀", "[^a-zA-Z0-9]+"], "want": true}
+{"fn": "matches", "args": ["INV-", "(?i)urgent|high"], "want": false}
+{"fn": "matches", "args": ["zoéDE76+,$-é  aab", "é+|€"], "want": true}
+{"fn": "matches", "args": [";7;€", "a.c"], "want": false}
+{"fn": "matches", "args": ["", "(?s)a.c"], "want": false}
+{"fn": "matches", "args": ["<a@b>2026-01", "(?m)^INV"], "want": false}
+{"fn": "matches", "args": ["=abc;", "[A-Z]{2}[0-9]{2}"], "want": false}
+{"fn": "matches", "args": [",12\t€baaab;Urgent😀", "\\$[0-9]+"], "want": false}
+{"fn": "matches", "args": ["@7xHIGHabczoé", "\\bab\\b"], "want": false}
+{"fn": "matches", "args": ["", "x?y"], "want": false}
+{"fn": "matches", "args": ["", "a{2,3}?b"], "want": false}
+{"fn": "matches", "args": ["INVkey=vINV", "(ab|a)(c|bcd)?"], "want": false}
+{"fn": "matches", "args": ["=$@HIGH\n+", "\\.[a-z]{2,4}\\b"], "want": false}
+{"fn": "matches", "args": ["FRUrgent@zoé12INVb2026-01-02y", "[a-z]+@[a-z]+"], "want": true}
+{"fn": "matches", "args": ["", "[0-9]+"], "want": false}
+{"fn": "matches", "args": ["abINV-2026-01@jox<a@b>abcdx", "^INV-[0-9]+$"], "want": false}
+{"fn": "matches", "args": [" \t\t@+zoé,  FR", "^INV"], "want": false}
+{"fn": "matches", "args": ["", "[0-9]$"], "want": false}
+{"fn": "matches", "args": ["y", "\\s+"], "want": false}
+{"fn": "matches", "args": ["abc😀aaab", "\\d{4}-\\d{2}-\\d{2}"], "want": false}
+{"fn": "matches", "args": ["😀", "[^a-zA-Z0-9]+"], "want": true}
+{"fn": "matches", "args": ["abcd€HIGH@ \t", "(?i)urgent|high"], "want": true}
+{"fn": "matches", "args": ["abUrgentab2026-01-02-aabc2026-01-02aab", "é+|€"], "want": false}
+{"fn": "matches", "args": ["key=v", "a.c"], "want": false}
+{"fn": "matches", "args": ["INV-Urgent", "(?s)a.c"], "want": false}
+{"fn": "matches", "args": ["xé", "(?m)^INV"], "want": false}
+{"fn": "matches", "args": ["@DE76jo=yzoéc7abc", "[A-Z]{2}[0-9]{2}"], "want": true}
+{"fn": "matches", "args": ["é2026-01zoé", "\\$[0-9]+"], "want": false}
+{"fn": "matches", "args": ["é-12<a@b>\naab..comHIGH", "\\bab\\b"], "want": false}
+{"fn": "matches", "args": ["€  😀c", "x?y"], "want": false}
+{"fn": "matches", "args": ["x@x", "a{2,3}?b"], "want": false}
+{"fn": "matches", "args": ["😀INV-😀INV  12$abcda-=aaab@+", "(ab|a)(c|bcd)?"], "want": true}
+{"fn": "matches", "args": ["ab+<a@b>+", "\\.[a-z]{2,4}\\b"], "want": false}
+{"fn": "matches", "args": ["HIGH\n2026-0112;2026-01-02<a@b>😀2026-01+yx\t\n", "[a-z]+@[a-z]+"], "want": true}
+{"fn": "matches", "args": ["FRaaab2026-01", "[0-9]+"], "want": true}
+{"fn": "matches", "args": ["=aabcdzoé$<a@b>@@-\t<a@b>abc$", "^INV-[0-9]+$"], "want": false}
+{"fn": "matches", "args": ["2026-01", "^INV"], "want": false}
+{"fn": "matches", "args": ["aaab", "[0-9]$"], "want": false}
+{"fn": "matches", "args": ["", "\\s+"], "want": false}
+{"fn": "matches", "args": ["zoékey=v12", "\\d{4}-\\d{2}-\\d{2}"], "want": false}
+{"fn": "matches", "args": ["aaaba", "[^a-zA-Z0-9]+"], "want": false}
+{"fn": "matches", "args": [" é\n7abaabHIGH2026-01c", "(?i)urgent|high"], "want": true}
+{"fn": "matches", "args": ["", "é+|€"], "want": false}
+{"fn": "matches", "args": ["😀", "a.c"], "want": false}
+{"fn": "matches", "args": ["aaab€-", "(?s)a.c"], "want": false}
+{"fn": "matches", "args": [".\n2026-01-02INV-$2026-01éb.com  abcéUrgent;", "(?m)^INV"], "want": false}
+{"fn": "matches", "args": ["HIGHyFR", "[A-Z]{2}[0-9]{2}"], "want": false}
+{"fn": "matches", "args": ["12y", "\\$[0-9]+"], "want": false}
+{"fn": "matches", "args": [";@DE76;abcx", "\\bab\\b"], "want": false}
+{"fn": "matches", "args": ["  abc<a@b>.com", "x?y"], "want": false}
+{"fn": "matches", "args": ["zoéFR  ", "a{2,3}?b"], "want": false}
+{"fn": "matches", "args": ["y", "(ab|a)(c|bcd)?"], "want": false}
+{"fn": "matches", "args": ["", "\\.[a-z]{2,4}\\b"], "want": false}
+{"fn": "matches", "args": ["HIGHDE76zoé\n.comx", "[a-z]+@[a-z]+"], "want": false}
+{"fn": "matches", "args": ["", "[0-9]+"], "want": false}
+{"fn": "matches", "args": [",jo,abc   ", "^INV-[0-9]+$"], "want": false}
+{"fn": "matches", "args": ["$+,2026-01-02zoé  DE76<a@b>abcdkey=vaab.com@", "^INV"], "want": false}
+{"fn": "matches", "args": ["aaaby@ay€=+ x€INV=;", "[0-9]$"], "want": false}
+{"fn": "matches", "args": ["12FRjo,;😀12.comaab", "\\s+"], "want": false}
+{"fn": "matches", "args": ["cc", "\\d{4}-\\d{2}-\\d{2}"], "want": false}
+{"fn": "matches", "args": ["ab\t12b aaab+key=v-+  Urgent+é", "[^a-zA-Z0-9]+"], "want": true}
+{"fn": "matches", "args": ["€7  INV.-12😀FR", "(?i)urgent|high"], "want": false}
+{"fn": "matches", "args": ["DE76INV€INVcINV-", "é+|€"], "want": true}
+{"fn": "matches", "args": ["DE76b+y", "a.c"], "want": false}
+{"fn": "matches", "args": ["key=vjoaaabUrgent\nyINV7$", "(?s)a.c"], "want": false}
+{"fn": "matches", "args": ["€", "(?m)^INV"], "want": false}
+{"fn": "matches", "args": ["é😀jojo.;", "[A-Z]{2}[0-9]{2}"], "want": false}
+{"fn": "matches", "args": ["é2026-01-02", "\\$[0-9]+"], "want": false}
+{"fn": "matches", "args": ["abcdaab2026-012026-01-02", "\\bab\\b"], "want": false}
+{"fn": "matches", "args": ["INV-7a-aaab y\ty", "x?y"], "want": true}
+{"fn": "matches", "args": ["😀aaab+\tzoé.com", "a{2,3}?b"], "want": true}
+{"fn": "matches", "args": ["2026-01-02<a@b>  abcdINV-FRUrgent-abcdéy7ab<a@b>", "(ab|a)(c|bcd)?"], "want": true}
+{"fn": "matches", "args": ["xINV-b\n", "\\.[a-z]{2,4}\\b"], "want": false}
+{"fn": "matches", "args": ["abc2026-01DE76DE76ab7", "[a-z]+@[a-z]+"], "want": false}
+{"fn": "matches", "args": ["", "[0-9]+"], "want": false}
+{"fn": "matches", "args": ["=key=v  ", "^INV-[0-9]+$"], "want": false}
+{"fn": "matches", "args": ["aaab,aab.comjo😀", "^INV"], "want": false}
+{"fn": "matches", "args": ["€\t", "[0-9]$"], "want": false}
+{"fn": "matches", "args": ["", "\\s+"], "want": false}
+{"fn": "matches", "args": ["abcdHIGHaINV-aab  abc<a@b>Urgent.  éy2026-01-02", "\\d{4}-\\d{2}-\\d{2}"], "want": true}
+{"fn": "matches", "args": ["zoé.com", "[^a-zA-Z0-9]+"], "want": true}
+{"fn": "matches", "args": ["aaab; INVHIGHDE76", "(?i)urgent|high"], "want": true}
+{"fn": "matches", "args": ["jo12,jo-@Urgent7ab=joabcd,é", "é+|€"], "want": true}
+{"fn": "matches", "args": ["@.com\tzoé; <a@b>€2026-01", "a.c"], "want": false}
+{"fn": "matches", "args": [" zoéb2026-01-02.comUrgentDE76,éb2026-01-02ab,<a@b>", "(?s)a.c"], "want": false}
+{"fn": "matches", "args": [";.,jo", "(?m)^INV"], "want": false}
+{"fn": "matches", "args": ["b@", "[A-Z]{2}[0-9]{2}"], "want": false}
+{"fn": "matches", "args": ["€€2026-01-02key=vcx- 2026-01aab,HIGHabINV-", "\\$[0-9]+"], "want": false}
+{"fn": "matches", "args": ["2026-01FR+aabzoéaaabxUrgenty7   INV-abcd", "\\bab\\b"], "want": false}
+{"fn": "matches", "args": ["yzoé", "x?y"], "want": true}
+{"fn": "matches", "args": [".comFRay12.+$\n <a@b>key=vzoéx", "a{2,3}?b"], "want": false}
+{"fn": "matches", "args": ["abcdaab", "(ab|a)(c|bcd)?"], "want": true}
+{"fn": "matches", "args": ["@abcd\nabINVabcdé,INV", "\\.[a-z]{2,4}\\b"], "want": false}
+{"fn": "matches", "args": ["INV-€aab=12HIGH", "[a-z]+@[a-z]+"], "want": false}
+{"fn": "matches", "args": ["x INV-=", "[0-9]+"], "want": false}
+{"fn": "matches", "args": ["abcd.cxjoy", "^INV-[0-9]+$"], "want": false}
+{"fn": "matches", "args": ["$+c", "^INV"], "want": false}
+{"fn": "matches", "args": ["xDE76aaab<a@b>", "[0-9]$"], "want": false}
+{"fn": "matches", "args": [",=aab$xc-=DE76", "\\s+"], "want": false}
+{"fn": "matches", "args": ["zoé😀", "\\d{4}-\\d{2}-\\d{2}"], "want": false}
+{"fn": "matches", "args": ["€", "[^a-zA-Z0-9]+"], "want": true}
+{"fn": "matches", "args": ["aaba", "(?i)urgent|high"], "want": false}
+{"fn": "matches", "args": ["ckey=v", "é+|€"], "want": false}
+{"fn": "matches", "args": ["aaabINV", "a.c"], "want": false}
+{"fn": "matches", "args": ["HIGHkey=v=", "(?s)a.c"], "want": false}
+{"fn": "matches", "args": ["jo ; \t=", "(?m)^INV"], "want": false}
+{"fn": "matches", "args": ["\n HIGHc zoé12.yx\tc\t7", "[A-Z]{2}[0-9]{2}"], "want": false}
+{"fn": "matches", "args": ["c", "\\$[0-9]+"], "want": false}
+{"fn": "matches", "args": ["$😀DE76.+;", "\\bab\\b"], "want": false}
+{"fn": "matches", "args": ["xjoé7INVaabFRHIGH,+@-baaab", "x?y"], "want": false}
+{"fn": "matches", "args": ["aabab<a@b>aab€HIGH 😀", "a{2,3}?b"], "want": true}
+{"fn": "matches", "args": ["abcINV-", "(ab|a)(c|bcd)?"], "want": true}
+{"fn": "matches", "args": ["abcd  12", "\\.[a-z]{2,4}\\b"], "want": false}
+{"fn": "matches", "args": ["DE76aab12bzoéabcd", "[a-z]+@[a-z]+"], "want": false}
+{"fn": "matches", "args": [";cDE76\t,.com.com==x$.comcUrgent", "[0-9]+"], "want": true}
+{"fn": "matches", "args": ["12FR", "^INV-[0-9]+$"], "want": false}
+{"fn": "matches", "args": ["INV-", "^INV"], "want": true}
+{"fn": "matches", "args": ["", "[0-9]$"], "want": false}
+{"fn": "matches", "args": ["xc$xkey=vjo", "\\s+"], "want": false}
+{"fn": "matches", "args": ["12HIGHHIGH\tINV- 2026-01DE76=", "\\d{4}-\\d{2}-\\d{2}"], "want": false}
+{"fn": "matches", "args": ["yaba", "[^a-zA-Z0-9]+"], "want": false}
+{"fn": "matches", "args": ["é12é=  $aaab;+", "(?i)urgent|high"], "want": false}
+{"fn": "matches", "args": ["", "é+|€"], "want": false}
+{"fn": "matches", "args": [".comkey=v12;12.comHIGH😀  ", "a.c"], "want": false}
+{"fn": "matches", "args": ["@2026-01-02   éy+HIGH2026-01-022026-01-02abcdbFR=", "(?s)a.c"], "want": true}
+{"fn": "matches", "args": ["key=vabc", "(?m)^INV"], "want": false}
+{"fn": "matches", "args": ["y", "[A-Z]{2}[0-9]{2}"], "want": false}
+{"fn": "matches", "args": ["", "\\$[0-9]+"], "want": false}
+{"fn": "matches", "args": ["😀", "\\bab\\b"], "want": false}
+{"fn": "matches", "args": ["2026-01key=vzoéUrgent\t-😀é\n", "x?y"], "want": true}
+{"fn": "matches", "args": ["2026-01-02=y", "a{2,3}?b"], "want": false}
+{"fn": "matches", "args": ["7$.,", "(ab|a)(c|bcd)?"], "want": false}
+{"fn": "matches", "args": ["$$FR", "\\.[a-z]{2,4}\\b"], "want": false}
+{"fn": "matches", "args": ["abcd@2026-01", "[a-z]+@[a-z]+"], "want": false}
+{"fn": "matches", "args": ["", "[0-9]+"], "want": false}
+{"fn": "matches", "args": ["7b$zoéé;2026-01INV  ", "^INV-[0-9]+$"], "want": false}
+{"fn": "matches", "args": ["-DE76", "^INV"], "want": false}
+{"fn": "matches", "args": ["<a@b>HIGHaabaab..,bDE76", "[0-9]$"], "want": true}
+{"fn": "matches", "args": ["\n<a@b>;\nUrgent$", "\\s+"], "want": true}
+{"fn": "matches", "args": ["12", "\\d{4}-\\d{2}-\\d{2}"], "want": false}
+{"fn": "matches", "args": ["é", "[^a-zA-Z0-9]+"], "want": true}
+{"fn": "matches", "args": [",\t€.com", "(?i)urgent|high"], "want": false}
+{"fn": "matches", "args": ["abc", "é+|€"], "want": false}
+{"fn": "matches", "args": ["", "a.c"], "want": false}
+{"fn": "matches", "args": ["", "(?s)a.c"], "want": false}
+{"fn": "matches", "args": ["", "(?m)^INV"], "want": false}
+{"fn": "matches", "args": ["", "[A-Z]{2}[0-9]{2}"], "want": false}
+{"fn": "matches", "args": ["b y", "\\$[0-9]+"], "want": false}
+{"fn": "matches", "args": ["😀7,cb=aaabaabINV", "\\bab\\b"], "want": false}
+{"fn": "matches", "args": ["@12abcdjo", "x?y"], "want": false}
+{"fn": "matches", "args": ["zoéé@7\n DE762026-01-02€", "a{2,3}?b"], "want": false}
+{"fn": "matches", "args": [",", "(ab|a)(c|bcd)?"], "want": false}
+{"fn": "matches", "args": [",HIGHINV-<a@b>abckey=v  FRc7Urgent  INV2026-01-02", "\\.[a-z]{2,4}\\b"], "want": false}
+{"fn": "matches", "args": ["@\nxy12b@<a@b>@", "[a-z]+@[a-z]+"], "want": true}
+{"fn": "matches", "args": [".com,", "[0-9]+"], "want": false}
+{"fn": "matches", "args": ["€", "^INV-[0-9]+$"], "want": false}
+{"fn": "matches", "args": ["INVabc", "^INV"], "want": true}
+{"fn": "matches", "args": ["HIGH", "[0-9]$"], "want": false}
+{"fn": "matches", "args": ["12Urgentkey=v;", "\\s+"], "want": false}
+{"fn": "matches", "args": ["", "\\d{4}-\\d{2}-\\d{2}"], "want": false}
+{"fn": "matches", "args": ["2026-01", "[^a-zA-Z0-9]+"], "want": true}
+{"fn": "matches", "args": ["INV-HIGH", "(?i)urgent|high"], "want": true}
+{"fn": "matches", "args": ["joINV-12aab\n<a@b>", "é+|€"], "want": false}
+{"fn": "matches", "args": ["  c", "a.c"], "want": false}
+{"fn": "matches", "args": ["€", "(?s)a.c"], "want": false}
+{"fn": "matches", "args": ["aabINV", "(?m)^INV"], "want": false}
+{"fn": "matches", "args": ["  😀7;joa", "[A-Z]{2}[0-9]{2}"], "want": false}
+{"fn": "matches", "args": ["aaabHIGHFR", "\\$[0-9]+"], "want": false}
+{"fn": "matches", "args": ["b2026-01-02aaababc=  ;$aaab cHIGHHIGHINV", "\\bab\\b"], "want": false}
+{"fn": "matches", "args": ["aaabzoékey=v.HIGHx", "x?y"], "want": true}
+{"fn": "matches", "args": ["-12abcd", "a{2,3}?b"], "want": false}
+{"fn": "matches", "args": ["\nzoé", "(ab|a)(c|bcd)?"], "want": false}
+{"fn": "matches", "args": ["ykey=vaabUrgent$aaab", "\\.[a-z]{2,4}\\b"], "want": false}
+{"fn": "matches", "args": ["2026-01-02abcdaab€ab😀", "[a-z]+@[a-z]+"], "want": false}
+{"fn": "matches", "args": ["cFR<a@b>a.comINVcaaabx12zoézoé2026-01$", "[0-9]+"], "want": true}
+{"fn": "matches", "args": [".++zoé", "^INV-[0-9]+$"], "want": false}
+{"fn": "matches", "args": ["a xé 😀aaaabx", "^INV"], "want": false}
+{"fn": "matches", "args": ["HIGHjo.", "[0-9]$"], "want": false}
+{"fn": "matches", "args": ["aFR<a@b><a@b>", "\\s+"], "want": false}
+{"fn": "matches", "args": ["-\n", "\\d{4}-\\d{2}-\\d{2}"], "want": false}
+{"fn": "matches", "args": ["zoéaaabé\t\tFRDE767$;zoéUrgent.INV-", "[^a-zA-Z0-9]+"], "want": true}
+{"fn": "matches", "args": ["😀7<a@b>,abcd;key=vbaab", "(?i)urgent|high"], "want": false}
+{"fn": "matches", "args": ["$  .\n", "é+|€"], "want": false}
+{"fn": "matches", "args": ["  7", "a.c"], "want": false}
+{"fn": "matches", "args": ["", "(?s)a.c"], "want": false}
+{"fn": "matches", "args": ["2026-01+12", "(?m)^INV"], "want": false}
+{"fn": "matches", "args": ["abcdjo$bDE76jo7key=v  bkey=vjoabckey=v", "[A-Z]{2}[0-9]{2}"], "want": true}
+{"fn": "matches", "args": ["zoéaababc+@aab+@.com", "\\$[0-9]+"], "want": false}
+{"fn": "matches", "args": ["", "\\bab\\b"], "want": false}
+{"fn": "matches", "args": ["abcd €HIGH", "x?y"], "want": false}
+{"fn": "matches", "args": ["ab+éHIGH aaab", "a{2,3}?b"], "want": true}
+{"fn": "matches", "args": ["yjo", "(ab|a)(c|bcd)?"], "want": false}
+{"fn": "matches", "args": ["Urgent", "\\.[a-z]{2,4}\\b"], "want": false}
+{"fn": "matches", "args": ["12  @@€@", "[a-z]+@[a-z]+"], "want": false}
+{"fn": "matches", "args": ["=DE7612", "[0-9]+"], "want": true}
+{"fn": "matches", "args": ["2026-01Urgent2026-01-02", "^INV-[0-9]+$"], "want": false}
+{"fn": "matches", "args": ["DE76 ", "^INV"], "want": false}
+{"fn": "matches", "args": ["abcdx\t$FRkey=vkey=v<a@b>  ", "[0-9]$"], "want": false}
+{"fn": "matches", "args": ["2026-01-02\n7;", "\\s+"], "want": true}
+{"fn": "matches", "args": ["", "\\d{4}-\\d{2}-\\d{2}"], "want": false}
+{"fn": "matches", "args": ["+jo", "[^a-zA-Z0-9]+"], "want": true}
+{"fn": "matches", "args": ["=abcdabc.com7INVFRx;aab.+aaabINV", "(?i)urgent|high"], "want": false}
+{"fn": "matches", "args": ["FRUrgent72026-01abcab", "é+|€"], "want": false}
+{"fn": "matches", "args": [".com cINVHIGHFR12éb", "a.c"], "want": false}
+{"fn": "matches", "args": ["7=$,<a@b>@ab\nc", "(?s)a.c"], "want": false}
+{"fn": "matches", "args": ["aab12DE76.", "(?m)^INV"], "want": false}
+{"fn": "matches", "args": ["INVINVc7abcHIGH", "[A-Z]{2}[0-9]{2}"], "want": false}
+{"fn": "matches", "args": ["aaab", "\\$[0-9]+"], "want": false}
+{"fn": "matches", "args": ["abcUrgent\taaab", "\\bab\\b"], "want": false}
+{"fn": "matches", "args": ["-", "x?y"], "want": false}
+{"fn": "matches", "args": ["2026-01-02b  Urgent2026-01-02abc", "a{2,3}?b"], "want": false}
+{"fn": "matches", "args": ["abcd\nzoé12", "(ab|a)(c|bcd)?"], "want": true}
+{"fn": "matches", "args": ["", "\\.[a-z]{2,4}\\b"], "want": false}
+{"fn": "matches", "args": ["😀zoéabcdaab", "[a-z]+@[a-z]+"], "want": false}
+{"fn": "matches", "args": ["\t", "[0-9]+"], "want": false}
+{"fn": "matches", "args": ["<a@b>y=ézoéxxa€", "^INV-[0-9]+$"], "want": false}
+{"fn": "matches", "args": ["xx7DE76FRUrgent\n2026-01-022026-01", "^INV"], "want": false}
+{"fn": "matches", "args": ["b", "[0-9]$"], "want": false}
+{"fn": "matches", "args": ["+\t  <a@b>yzoé; aaab", "\\s+"], "want": true}
+{"fn": "matches", "args": ["\naaab", "\\d{4}-\\d{2}-\\d{2}"], "want": false}
+{"fn": "matches", "args": ["\na  7INVaaab", "[^a-zA-Z0-9]+"], "want": true}
+{"fn": "matches", "args": ["", "(?i)urgent|high"], "want": false}
+{"fn": "matches", "args": ["ab2026-01-02INV-.comaaabkey=v", "é+|€"], "want": false}
+{"fn": "matches", "args": ["xDE76", "a.c"], "want": false}
+{"fn": "matches", "args": ["FR", "(?s)a.c"], "want": false}
+{"fn": "matches", "args": ["xaaab", "(?m)^INV"], "want": false}
+{"fn": "matches", "args": ["$2026-01-02$  é<a@b>  bzoé", "[A-Z]{2}[0-9]{2}"], "want": false}
+{"fn": "matches", "args": ["caaab+ab", "\\$[0-9]+"], "want": false}
+{"fn": "matches", "args": ["", "\\bab\\b"], "want": false}
+{"fn": "matches", "args": ["+FR@HIGH.comabcdabc\t+FR12HIGH,zoé", "x?y"], "want": false}
+{"fn": "matches", "args": ["€a", "a{2,3}?b"], "want": false}
+{"fn": "matches", "args": [",abyaab.comzoé12=x\t\tDE76abcd.", "(ab|a)(c|bcd)?"], "want": true}
+{"fn": "matches", "args": [",", "\\.[a-z]{2,4}\\b"], "want": false}
+{"fn": "matches", "args": ["<a@b>2026-01bc;\tabc@.", "[a-z]+@[a-z]+"], "want": true}
+{"fn": "capture", "args": ["  b.comINVINVa  abcd@FRx-éé", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": ["++aa", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": [" abcdaaab2026-01ékey=v.com12€", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": {"key": "key", "value": "v.com12€"}}
+{"fn": "capture", "args": ["-é😀😀.12 2026-01.com", "(?<a>x)?(?<b>y)"], "want": null}
+{"fn": "capture", "args": ["zoé2026-01-02key=v", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": [";HIGHaaab;HIGHb", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": ""}}
+{"fn": "capture", "args": ["aabcd", "(?<all>(?<head>a+)(?<tail>b*))"], "want": {"all": "aab", "head": "aa", "tail": "b"}}
+{"fn": "capture", "args": ["HIGHaab\t€", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": {"d": null, "w": "aab"}}
+{"fn": "capture", "args": ["", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": null}
+{"fn": "capture", "args": ["INV-=-", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": ["key=v\t-zoéINV-abc HIGH=", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": ["UrgentaaababcdFRjoFR", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": ["zoéjo;", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": null}
+{"fn": "capture", "args": ["", "(?<a>x)?(?<b>y)"], "want": null}
+{"fn": "capture", "args": ["  abcda<a@b>DE762026-01", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": ["\tINV", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": ""}}
+{"fn": "capture", "args": ["abcdaabjoab", "(?<all>(?<head>a+)(?<tail>b*))"], "want": {"all": "ab", "head": "a", "tail": "b"}}
+{"fn": "capture", "args": ["<a@b>HIGH", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": {"d": null, "w": "a"}}
+{"fn": "capture", "args": ["aabkey=vaab\n+a\n  $", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": null}
+{"fn": "capture", "args": ["abcé", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": ["INV-+key=vjo", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": [" abjob€abcd", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": ["12INVaaabab", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": null}
+{"fn": "capture", "args": ["INV-INV-INV-7+ab$key=v😀zoé12  <a@b>abcd", "(?<a>x)?(?<b>y)"], "want": {"a": null, "b": "y"}}
+{"fn": "capture", "args": ["INV.", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": ["", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": ""}}
+{"fn": "capture", "args": [".;Urgentabcd€\n2026-01key=vx", "(?<all>(?<head>a+)(?<tail>b*))"], "want": {"all": "ab", "head": "a", "tail": "b"}}
+{"fn": "capture", "args": ["-.", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": null}
+{"fn": "capture", "args": ["aabxbx.comabcUrgent@aaab", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": null}
+{"fn": "capture", "args": ["HIGH2026-01-022026-01-02aaab", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": ["a", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": ["éHIGHjo;INV12DE76$abccaabaaababcd", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": ["7+.", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": null}
+{"fn": "capture", "args": ["2026-01INV-é", "(?<a>x)?(?<b>y)"], "want": null}
+{"fn": "capture", "args": [".comaabINV$12DE76", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": ["\nHIGH+zoéDE76@", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": ""}}
+{"fn": "capture", "args": ["jozoéjo", "(?<all>(?<head>a+)(?<tail>b*))"], "want": null}
+{"fn": "capture", "args": ["aaab", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": {"d": null, "w": "aaab"}}
+{"fn": "capture", "args": ["abc-", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": null}
+{"fn": "capture", "args": [" ;key=v-2026-01-02 ", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": ["2026-01-02", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": ["2026-01,12", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": {"year": "2026", "month": "01", "day": null}}
+{"fn": "capture", "args": ["abcd   ,joDE76€\nx", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": null}
+{"fn": "capture", "args": ["DE76aab7INV-ab2026-01-02DE76Urgent2026-01-02", "(?<a>x)?(?<b>y)"], "want": null}
+{"fn": "capture", "args": [",zoékey=vkey=v;yINV-abcd+", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": ["DE76😀", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": ""}}
+{"fn": "capture", "args": [",2026-01-02aab=zoéjo", "(?<all>(?<head>a+)(?<tail>b*))"], "want": {"all": "aab", "head": "aa", "tail": "b"}}
+{"fn": "capture", "args": ["7ab", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": {"d": "7", "w": null}}
+{"fn": "capture", "args": ["+DE76", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": {"sign": null, "int": "76", "dec": null}}
+{"fn": "capture", "args": ["2026-01-02joé@", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": ["zoé+.", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": ["\tjo.comabc<a@b>aaabéHIGH  ", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": ["é\tHIGH", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": null}
+{"fn": "capture", "args": ["zoé\t", "(?<a>x)?(?<b>y)"], "want": null}
+{"fn": "capture", "args": ["aaababFR", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": ["INVc€=INV-DE76;😀\n", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": "INV", "n": ""}}
+{"fn": "capture", "args": [",.com", "(?<all>(?<head>a+)(?<tail>b*))"], "want": null}
+{"fn": "capture", "args": ["😀;\tUrgent7bababcdx", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": {"d": null, "w": "rgent"}}
+{"fn": "capture", "args": ["zoé  12", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": {"sign": null, "int": "12", "dec": null}}
+{"fn": "capture", "args": [" ", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": ["joDE76😀ééabcd", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": {"country": "DE", "number": "76"}}
+{"fn": "capture", "args": ["", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": ["", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": null}
+{"fn": "capture", "args": ["y\tzoé-$<a@b><a@b>HIGH.aab  c <a@b>", "(?<a>x)?(?<b>y)"], "want": {"a": null, "b": "y"}}
+{"fn": "capture", "args": ["", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": ["  INV-\t;y12@x ", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": ""}}
+{"fn": "capture", "args": ["jozoé=", "(?<all>(?<head>a+)(?<tail>b*))"], "want": null}
+{"fn": "capture", "args": ["", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": null}
+{"fn": "capture", "args": ["INV;", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": null}
+{"fn": "capture", "args": ["éDE76HIGH.ab.DE76=2026-01-02", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": ["INV@", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": ["UrgentDE76zoé€7 2026-01-02aaab2026-01", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": {"year": "2026", "month": "01", "day": "02"}}
+{"fn": "capture", "args": ["😀2026-01-02abc<a@b>yabc<a@b>a😀", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": null}
+{"fn": "capture", "args": ["yaéINV2026-01-02INV;aaabzoé", "(?<a>x)?(?<b>y)"], "want": {"a": null, "b": "y"}}
+{"fn": "capture", "args": ["7aba", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": [";", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": ""}}
+{"fn": "capture", "args": ["zoé7<a@b>x€.", "(?<all>(?<head>a+)(?<tail>b*))"], "want": {"all": "a", "head": "a", "tail": ""}}
+{"fn": "capture", "args": ["", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": null}
+{"fn": "capture", "args": ["7.com", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": {"sign": null, "int": "7", "dec": null}}
+{"fn": "capture", "args": ["aaby,-.com  \n2026-01.com", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": ["<a@b>  INV-12aaabx", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": [".comFR", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": ["12\t", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": null}
+{"fn": "capture", "args": ["abébaab-é;aab ", "(?<a>x)?(?<b>y)"], "want": null}
+{"fn": "capture", "args": ["", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": ["", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": ""}}
+{"fn": "capture", "args": [".aabb\nabDE76abéDE76+2026-01-0212 b", "(?<all>(?<head>a+)(?<tail>b*))"], "want": {"all": "aabb", "head": "aa", "tail": "bb"}}
+{"fn": "capture", "args": ["key=vcUrgent=\tINV-", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": {"d": null, "w": "key"}}
+{"fn": "capture", "args": ["key=v2026-01-02b12", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": {"sign": null, "int": "2026", "dec": null}}
+{"fn": "capture", "args": ["2026-01c@INVjo@jo@DE76", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": ["", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": ["@7jo.<a@b>.com\n  Urgent", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": ["key=v<a@b>x€ézoé\nUrgentc", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": {"key": "key", "value": "v<a@b>x€ézoé\nUrgentc"}}
+{"fn": "capture", "args": ["b\n.comaababcINV-+12DE762026-01yHIGH7+", "(?<a>x)?(?<b>y)"], "want": {"a": null, "b": "y"}}
+{"fn": "capture", "args": ["..com<a@b>éaaby", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": ["", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": ""}}
+{"fn": "capture", "args": ["2026-01<a@b>,\n.aab2026-01INV-UrgentUrgentbzoé;@", "(?<all>(?<head>a+)(?<tail>b*))"], "want": {"all": "a", "head": "a", "tail": ""}}
+{"fn": "capture", "args": ["c;UrgentDE76abcd  .com\nab", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": {"d": null, "w": "c"}}
+{"fn": "capture", "args": ["@aab€.INV-@", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": null}
+{"fn": "capture", "args": ["é\nDE76aaab", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": ["zoé.coma", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": ["", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": ["aaab=7key=v7  é12x2026-01-02jo\n=12", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": {"key": "aaab", "value": "7key=v7"}}
+{"fn": "capture", "args": ["", "(?<a>x)?(?<b>y)"], "want": null}
+{"fn": "capture", "args": [".com", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": ["INV- =é", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": "INV", "n": ""}}
+{"fn": "capture", "args": ["$ykey=v", "(?<all>(?<head>a+)(?<tail>b*))"], "want": null}
+{"fn": "capture", "args": [",12.combaaab2026-01-02x+abcd", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": {"d": "12", "w": null}}
+{"fn": "capture", "args": ["UrgentDE76jo;", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": {"sign": null, "int": "76", "dec": null}}
+{"fn": "capture", "args": ["INVHIGHINVjoab2026-01-02 zoéczoéé;😀INV-", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": [".comc\n$$\t\n\t€UrgentcUrgent@=", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": ["abc-", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": ["", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": null}
+{"fn": "capture", "args": ["INV-ab", "(?<a>x)?(?<b>y)"], "want": null}
+{"fn": "capture", "args": ["yaab", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": ["", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": ""}}
+{"fn": "capture", "args": ["aababc\nDE76=zoé", "(?<all>(?<head>a+)(?<tail>b*))"], "want": {"all": "aab", "head": "aa", "tail": "b"}}
+{"fn": "capture", "args": ["Urgentzoé", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": {"d": null, "w": "rgentzo"}}
+{"fn": "capture", "args": ["", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": null}
+{"fn": "capture", "args": ["a@zoé", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": ["", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": ["2026-01-02€7Urgent2026-01abc", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": {"year": "2026", "month": "01", "day": "02"}}
+{"fn": "capture", "args": ["€a-12", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": null}
+{"fn": "capture", "args": ["2026-01-02,c2026-01a2026-01-02baabé\t@abcabc+", "(?<a>x)?(?<b>y)"], "want": null}
+{"fn": "capture", "args": ["12$", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": [".comUrgentINV<a@b>HIGHb", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": ""}}
+{"fn": "capture", "args": ["FRay", "(?<all>(?<head>a+)(?<tail>b*))"], "want": {"all": "a", "head": "a", "tail": ""}}
+{"fn": "capture", "args": ["FR7\n", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": {"d": "7", "w": null}}
+{"fn": "capture", "args": ["", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": null}
+{"fn": "capture", "args": ["2026-01-02aaab-+INV-$$<a@b>2026-012026-01aab key=vb", "<(?<mail>[^>]+)>"], "want": {"mail": "a@b"}}
+{"fn": "capture", "args": ["é@zoé$+aaabya", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": ["x\t12jo;INVUrgentb@+by2026-017", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": {"year": "2026", "month": "01", "day": null}}
+{"fn": "capture", "args": ["Urgent-12key=v=.key=v=aab", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": {"key": "key", "value": "v=.key=v=aab"}}
+{"fn": "capture", "args": ["12+<a@b>abcd", "(?<a>x)?(?<b>y)"], "want": null}
+{"fn": "capture", "args": ["y2026-01-02€+", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": [".", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": ""}}
+{"fn": "capture", "args": ["abaab zoé;HIGH", "(?<all>(?<head>a+)(?<tail>b*))"], "want": {"all": "ab", "head": "a", "tail": "b"}}
+{"fn": "capture", "args": ["", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": null}
+{"fn": "capture", "args": ["12;aékey=vjo", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": {"sign": null, "int": "12", "dec": null}}
+{"fn": "capture", "args": ["x", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": ["y  \ty2026-01-027", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": [".+.INV-", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": ["key=v@INV-key=vUrgent😀\n7,", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": {"key": "key", "value": "v@INV-key=vUrgent😀\n7,"}}
+{"fn": "capture", "args": ["DE762026-01-02b.y\nINV😀2026-01  ;,@é", "(?<a>x)?(?<b>y)"], "want": {"a": null, "b": "y"}}
+{"fn": "capture", "args": ["y2026-01-02aaabINV-key=v", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": ["7", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": "7"}}
+{"fn": "capture", "args": ["abcd", "(?<all>(?<head>a+)(?<tail>b*))"], "want": {"all": "ab", "head": "a", "tail": "b"}}
+{"fn": "capture", "args": ["yHIGH€", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": {"d": null, "w": "y"}}
+{"fn": "capture", "args": ["aHIGH<a@b>", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": null}
+{"fn": "capture", "args": ["", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": ["", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": ["Urgent", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": ["", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": null}
+{"fn": "capture", "args": ["", "(?<a>x)?(?<b>y)"], "want": null}
+{"fn": "capture", "args": ["$;$", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": [" b-", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": ""}}
+{"fn": "capture", "args": ["<a@b>@y", "(?<all>(?<head>a+)(?<tail>b*))"], "want": {"all": "a", "head": "a", "tail": ""}}
+{"fn": "capture", "args": ["INV-+", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": null}
+{"fn": "capture", "args": ["<a@b>", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": null}
+{"fn": "capture", "args": ["2026-01abUrgentaxabcdab😀😀", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": ["jo", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": ["7", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": ["", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": null}
+{"fn": "capture", "args": ["<a@b>é--", "(?<a>x)?(?<b>y)"], "want": null}
+{"fn": "capture", "args": ["y", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": ["7x=;HIGHINV-b--", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": "7"}}
+{"fn": "capture", "args": ["abcd", "(?<all>(?<head>a+)(?<tail>b*))"], "want": {"all": "ab", "head": "a", "tail": "b"}}
+{"fn": "capture", "args": ["2026-01abc ", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": {"d": "2026", "w": null}}
+{"fn": "capture", "args": ["abcd$ ", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": null}
+{"fn": "capture", "args": [".com-", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": ["yaaabzoé@7+=ézoé", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": ["", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": ["  INV-@b", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": null}
+{"fn": "capture", "args": ["xabcd", "(?<a>x)?(?<b>y)"], "want": null}
+{"fn": "capture", "args": ["abcb2026-01-02", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": ["aaab", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": ""}}
+{"fn": "capture", "args": ["Urgentkey=vzoé   7HIGH2026-01-02$", "(?<all>(?<head>a+)(?<tail>b*))"], "want": null}
+{"fn": "capture", "args": ["-\n12", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": {"d": "12", "w": null}}
+{"fn": "capture", "args": [".$", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": null}
+{"fn": "capture", "args": ["b<a@b>,", "<(?<mail>[^>]+)>"], "want": {"mail": "a@b"}}
+{"fn": "capture", "args": ["\nabcd😀😀$key=vaab12y2026-01+  €DE76", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": {"country": "DE", "number": "76"}}
+{"fn": "capture", "args": ["@", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": ["c", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": null}
+{"fn": "capture", "args": ["aab", "(?<a>x)?(?<b>y)"], "want": null}
+{"fn": "capture", "args": ["€abcéDE76=FRécckey=v,ykey=v2026-01", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": ["é+abINV-", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": ""}}
+{"fn": "capture", "args": ["7 -jo", "(?<all>(?<head>a+)(?<tail>b*))"], "want": null}
+{"fn": "capture", "args": ["x=key=v=INV€", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": {"d": null, "w": "x"}}
+{"fn": "capture", "args": ["INV-HIGH$joaaabjo.aaabaababcdjo,+", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": null}
+{"fn": "capture", "args": [".com.x-\t+INV\t😀HIGH@yHIGHabcd", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": ["é", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": ["", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": ["INV$\tzoéjoé", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": null}
+{"fn": "capture", "args": ["INV=aaab€", "(?<a>x)?(?<b>y)"], "want": null}
+{"fn": "capture", "args": [".comaFR12", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": ["$€.com", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": ""}}
+{"fn": "capture", "args": ["INV-joabcda", "(?<all>(?<head>a+)(?<tail>b*))"], "want": {"all": "ab", "head": "a", "tail": "b"}}
+{"fn": "capture", "args": ["@<a@b>2026-01-02 INV\tFR😀jo", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": {"d": null, "w": "a"}}
+{"fn": "capture", "args": ["abcdjo\n-zoéaaab", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": null}
+{"fn": "capture", "args": ["=ykey=v<a@b>INV-12-  INVabéb  a", "<(?<mail>[^>]+)>"], "want": {"mail": "a@b"}}
+{"fn": "capture", "args": ["zoéé,INV-INVa", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": ["", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": ["$=$abyDE76FRINV- zoé,€12FR", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": null}
+{"fn": "capture", "args": ["\t€2026-01xé<a@b>zoéaab@", "(?<a>x)?(?<b>y)"], "want": null}
+{"fn": "capture", "args": ["", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": ["", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": ""}}
+{"fn": "capture", "args": ["", "(?<all>(?<head>a+)(?<tail>b*))"], "want": null}
+{"fn": "capture", "args": ["€", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": null}
+{"fn": "capture", "args": ["x", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": null}
+{"fn": "capture", "args": ["FR.comabINV", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": ["<a@b>INV", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": ["INV-", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": ["    éINV-HIGH7", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": null}
+{"fn": "capture", "args": ["; abcd..\txjo.cINVHIGH$c", "(?<a>x)?(?<b>y)"], "want": null}
+{"fn": "capture", "args": ["FR<a@b>,", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": ["Urgentaabé2026-01key=v😀$y12", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": ""}}
+{"fn": "capture", "args": ["aabFRjo", "(?<all>(?<head>a+)(?<tail>b*))"], "want": {"all": "aab", "head": "aa", "tail": "b"}}
+{"fn": "capture", "args": ["=INV-abc;  abaabaaaby2026-01INV2026-01-02xabc", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": {"d": null, "w": "abc"}}
+{"fn": "capture", "args": ["\nINV", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": null}
+{"fn": "capture", "args": ["\nkey=v2026-01-02.  éjoaabFR\t=\t=x", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": ["2026-01-02.", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": [",", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": ["=@,=key=v ", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": {"key": "key", "value": "v"}}
+{"fn": "capture", "args": ["..", "(?<a>x)?(?<b>y)"], "want": null}
+{"fn": "capture", "args": ["<a@b>\t€", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": ["2026-01-02\tx", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": "2026"}}
+{"fn": "capture", "args": ["2026-01", "(?<all>(?<head>a+)(?<tail>b*))"], "want": null}
+{"fn": "capture", "args": ["-.comay12DE762026-01@;", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": {"d": null, "w": "comay"}}
+{"fn": "capture", "args": ["$abc<a@b>aFRzoé", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": null}
+{"fn": "capture", "args": ["DE76aaab-Urgent\n 12Urgent,", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "capture", "args": ["@2026-01-02", "(?<country>[A-Z]{2})(?<number>[0-9]+)"], "want": null}
+{"fn": "capture", "args": ["+abcd+@$;", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?"], "want": null}
+{"fn": "capture", "args": ["", "(?<key>[a-z]+)=(?<value>[^ ;]*)"], "want": null}
+{"fn": "capture", "args": ["😀 ", "(?<a>x)?(?<b>y)"], "want": null}
+{"fn": "capture", "args": ["HIGH<a@b>2026-01-02b7HIGH", "(?<first>[a-zé]+) (?<last>[a-zé]+)"], "want": null}
+{"fn": "capture", "args": ["\ty@+  .12\naaab", "^(?<prefix>INV)?-?(?<n>[0-9]*)"], "want": {"prefix": null, "n": ""}}
+{"fn": "capture", "args": ["", "(?<all>(?<head>a+)(?<tail>b*))"], "want": null}
+{"fn": "capture", "args": ["", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?"], "want": null}
+{"fn": "capture", "args": ["aab<a@b>", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?"], "want": null}
+{"fn": "capture", "args": ["jo.comFRyb2026-01-02=abcdjo;+.@€", "<(?<mail>[^>]+)>"], "want": null}
+{"fn": "rewrite", "args": ["FR", "[0-9]+", "$$$$-"], "want": "FR"}
+{"fn": "rewrite", "args": ["$abc😀.", "(?<country>[A-Z]{2})(?<number>[0-9]+)", "$country $number$country"], "want": "$abc😀."}
+{"fn": "rewrite", "args": ["abkey=vaaabaaabyabc", "^INV-[0-9]+$", "}1$$"], "want": "abkey=vaaabaaabyabc"}
+{"fn": "rewrite", "args": ["zoé😀abcd€=INV", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?", "${day}"], "want": "zoé😀abcd€=INV"}
+{"fn": "rewrite", "args": ["=@2026-01-02aabb;-, x$.@+", "^INV", "$$$$$$"], "want": "=@2026-01-02aabb;-, x$.@+"}
+{"fn": "rewrite", "args": ["HIGHabcyHIGHy-a€UrgentINV y\nx", "(?<key>[a-z]+)=(?<value>[^ ;]*)", "}"], "want": "HIGHabcyHIGHy-a€UrgentINV y\nx"}
+{"fn": "rewrite", "args": ["key=vc", "[0-9]$", ""], "want": "key=vc"}
+{"fn": "rewrite", "args": ["é2026-01FR ", "(?<a>x)?(?<b>y)", "é"], "want": "é2026-01FR "}
+{"fn": "rewrite", "args": ["yDE76", "\\s+", "$$$$"], "want": "yDE76"}
+{"fn": "rewrite", "args": ["7aaab", "(?<first>[a-zé]+) (?<last>[a-zé]+)", "{"], "want": "7aaab"}
+{"fn": "rewrite", "args": ["€7-", "\\d{4}-\\d{2}-\\d{2}", " $$"], "want": "€7-"}
+{"fn": "rewrite", "args": ["<a@b>aaababcé=INV-y😀  a$2026-01ab\t", "[^a-zA-Z0-9]+", "$$"], "want": "$a$b$aaababc$INV$y$a$2026$01ab$"}
+{"fn": "rewrite", "args": ["zoé", "(?<all>(?<head>a+)(?<tail>b*))", ""], "want": "zoé"}
+{"fn": "rewrite", "args": ["éHIGHaINV-  2026-01", "(?i)urgent|high", "$$x}$$"], "want": "é$x}$aINV-  2026-01"}
+{"fn": "rewrite", "args": ["😀DE76abjo", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?", ""], "want": "😀DE"}
+{"fn": "rewrite", "args": ["@FRa\ncDE76", "é+|€", "$$$$"], "want": "@FRa\ncDE76"}
+{"fn": "rewrite", "args": ["", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?", "$$"], "want": ""}
+{"fn": "rewrite", "args": ["$,b<a@b>,,@2026-012026-01-02", "a.c", "$$$$$$$$"], "want": "$,b<a@b>,,@2026-012026-01-02"}
+{"fn": "rewrite", "args": ["\n,Urgent@,2026-01-02INVUrgentFRUrgent+abcd2026-01-022026-01", "<(?<mail>[^>]+)>", "$mail$mail{$$"], "want": "\n,Urgent@,2026-01-02INVUrgentFRUrgent+abcd2026-01-022026-01"}
+{"fn": "rewrite", "args": ["x12;", "(?s)a.c", "}"], "want": "x12;"}
+{"fn": "rewrite", "args": ["2026-01-02 $Urgent", "(?<country>[A-Z]{2})(?<number>[0-9]+)", ""], "want": "2026-01-02 $Urgent"}
+{"fn": "rewrite", "args": ["abcdINV\n", "(?m)^INV", "$$x"], "want": "abcdINV\n"}
+{"fn": "rewrite", "args": ["@€Urgent€y$", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?", "$$1"], "want": "@€Urgent€y$"}
+{"fn": "rewrite", "args": ["éx-INV-x @FR,y2026-01.com@Urgent", "[A-Z]{2}[0-9]{2}", "$$"], "want": "éx-INV-x @FR,y2026-01.com@Urgent"}
+{"fn": "rewrite", "args": ["FRabcUrgentabc\nDE76;Urgentabcdyx2026-01\t.com", "(?<key>[a-z]+)=(?<value>[^ ;]*)", "${value}$key$$"], "want": "FRabcUrgentabc\nDE76;Urgentabcdyx2026-01\t.com"}
+{"fn": "rewrite", "args": ["12+jozoé", "\\$[0-9]+", ""], "want": "12+jozoé"}
+{"fn": "rewrite", "args": ["éINV-<a@b>@abcd=INV2026-01;", "(?<a>x)?(?<b>y)", "${b}é$$${a}"], "want": "éINV-<a@b>@abcd=INV2026-01;"}
+{"fn": "rewrite", "args": ["7", "\\bab\\b", ""], "want": "7"}
+{"fn": "rewrite", "args": ["-y€ .DE76x.com@", "(?<first>[a-zé]+) (?<last>[a-zé]+)", "$first"], "want": "-y€ .DE76x.com@"}
+{"fn": "rewrite", "args": ["$\nDE76ab", "x?y", "$$$$$$$$"], "want": "$\nDE76ab"}
+{"fn": "rewrite", "args": ["2026-01\t", "a{2,3}?b", "-é"], "want": "2026-01\t"}
+{"fn": "rewrite", "args": [".comaabcd.", "(?<all>(?<head>a+)(?<tail>b*))", "$$$tail "], "want": ".com$b cd."}
+{"fn": "rewrite", "args": ["key=v  .", "(ab|a)(c|bcd)?", "$$ é-"], "want": "key=v  ."}
+{"fn": "rewrite", "args": ["Urgent;abjo<a@b>  ", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?", "$w$$1"], "want": "Urgent$1;abjo$1<a$1@b$1>  "}
+{"fn": "rewrite", "args": ["😀abc$", "\\.[a-z]{2,4}\\b", "-"], "want": "😀abc$"}
+{"fn": "rewrite", "args": ["INV-c", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?", "$sign$$"], "want": "INV-c"}
+{"fn": "rewrite", "args": ["7abckey=vb=zoé2026-01-02ab😀", "[a-z]+@[a-z]+", "$$x-"], "want": "7abckey=vb=zoé2026-01-02ab😀"}
+{"fn": "rewrite", "args": ["\n2026-01aaab", "<(?<mail>[^>]+)>", "${mail}"], "want": "\n2026-01aaab"}
+{"fn": "rewrite", "args": ["xabc", "[0-9]+", "$${ "], "want": "xabc"}
+{"fn": "rewrite", "args": ["", "(?<country>[A-Z]{2})(?<number>[0-9]+)", "$$$country "], "want": ""}
+{"fn": "rewrite", "args": ["Urgentabcd😀aab<a@b>bFR.comc", "^INV-[0-9]+$", ""], "want": "Urgentabcd😀aab<a@b>bFR.comc"}
+{"fn": "rewrite", "args": ["é2026-01jo7", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?", "$$$day$$$$"], "want": "é$$$jo7"}
+{"fn": "rewrite", "args": ["a+   INV,-\t\n", "^INV", "$$x$$"], "want": "a+   INV,-\t\n"}
+{"fn": "rewrite", "args": ["2026-01-02a", "(?<key>[a-z]+)=(?<value>[^ ;]*)", "$$$$$value$key"], "want": "2026-01-02a"}
+{"fn": "rewrite", "args": ["@abHIGH", "[0-9]$", "x$${"], "want": "@abHIGH"}
+{"fn": "rewrite", "args": [".comaab=INV", "(?<a>x)?(?<b>y)", "$$${a}"], "want": ".comaab=INV"}
+{"fn": "rewrite", "args": ["-,jo", "\\s+", ""], "want": "-,jo"}
+{"fn": "rewrite", "args": ["2026-01-02", "(?<first>[a-zé]+) (?<last>[a-zé]+)", "$last${first}$last$last"], "want": "2026-01-02"}
+{"fn": "rewrite", "args": ["", "\\d{4}-\\d{2}-\\d{2}", "$$xé"], "want": ""}
+{"fn": "rewrite", "args": ["abcd2026-01-02", "[^a-zA-Z0-9]+", "1$$é"], "want": "abcd20261$é011$é02"}
+{"fn": "rewrite", "args": ["Urgent😀2026-01y", "(?<all>(?<head>a+)(?<tail>b*))", "x${tail}${tail}{"], "want": "Urgent😀2026-01y"}
+{"fn": "rewrite", "args": ["-abcd", "(?i)urgent|high", "  $$$$"], "want": "-abcd"}
+{"fn": "rewrite", "args": ["-x.comUrgentjojo  ;😀", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?", "$d${d}${w}"], "want": "-x.comUrgentjojo  ;😀"}
+{"fn": "rewrite", "args": ["abc2026-01INVé  INV", "é+|€", "é-}}"], "want": "abc2026-01INVé-}}  INV"}
+{"fn": "rewrite", "args": ["aaabHIGHzoé €aaab", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?", "${dec}"], "want": "aaabHIGHzoé €aaab"}
+{"fn": "rewrite", "args": ["12jo", "a.c", " "], "want": "12jo"}
+{"fn": "rewrite", "args": ["<a@b>xHIGH.@$2026-01aaabHIGHabcdFRéab12", "<(?<mail>[^>]+)>", ""], "want": "xHIGH.@$2026-01aaabHIGHabcdFRéab12"}
+{"fn": "rewrite", "args": [".com", "(?s)a.c", "$$"], "want": ".com"}
+{"fn": "rewrite", "args": [";,2026-01.com", "(?<country>[A-Z]{2})(?<number>[0-9]+)", "$$$country}"], "want": ";,2026-01.com"}
+{"fn": "rewrite", "args": ["aaab key=v\nHIGHy", "(?m)^INV", "$$$$"], "want": "aaab key=v\nHIGHy"}
+{"fn": "rewrite", "args": ["7.$😀cb", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?", "$day$$"], "want": "7.$😀cb"}
+{"fn": "rewrite", "args": [" x$ ", "[A-Z]{2}[0-9]{2}", "}$$"], "want": " x$ "}
+{"fn": "rewrite", "args": [" ", "(?<key>[a-z]+)=(?<value>[^ ;]*)", "$$$$1"], "want": " "}
+{"fn": "rewrite", "args": ["-=c😀2026-01INV-abHIGHjo", "\\$[0-9]+", "$$"], "want": "-=c😀2026-01INV-abHIGHjo"}
+{"fn": "rewrite", "args": ["é\n+\n😀cabcab,2026-01$c<a@b>=", "(?<a>x)?(?<b>y)", "$b"], "want": "é\n+\n😀cabcab,2026-01$c<a@b>="}
+{"fn": "rewrite", "args": ["b", "\\bab\\b", "1-1$$"], "want": "b"}
+{"fn": "rewrite", "args": ["$HIGHé-$.com", "(?<first>[a-zé]+) (?<last>[a-zé]+)", "$last"], "want": "$HIGHé-$.com"}
+{"fn": "rewrite", "args": ["a$key=v", "x?y", "$$"], "want": "a$ke$=v"}
+{"fn": "rewrite", "args": ["zoéINV-abcFR.com7", "a{2,3}?b", "x "], "want": "zoéINV-abcFR.com7"}
+{"fn": "rewrite", "args": ["", "(?<all>(?<head>a+)(?<tail>b*))", "${all}x$tail${tail}"], "want": ""}
+{"fn": "rewrite", "args": ["\n-\n", "(ab|a)(c|bcd)?", "$$"], "want": "\n-\n"}
+{"fn": "rewrite", "args": ["c xDE76aab-HIGH12  ", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?", "$$$d"], "want": "$ $DE$76$-HIGH$12  "}
+{"fn": "rewrite", "args": ["", "\\.[a-z]{2,4}\\b", ""], "want": ""}
+{"fn": "rewrite", "args": ["jo", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?", "$int$$$$${dec}"], "want": "jo"}
+{"fn": "rewrite", "args": ["2026-01a\taabcdHIGHINVc😀", "[a-z]+@[a-z]+", "é$$"], "want": "2026-01a\taabcdHIGHINVc😀"}
+{"fn": "rewrite", "args": ["", "<(?<mail>[^>]+)>", "$mail${mail}${mail}é"], "want": ""}
+{"fn": "rewrite", "args": ["-bINV-@2026-01\t", "[0-9]+", ""], "want": "-bINV-@-\t"}
+{"fn": "rewrite", "args": ["INV2026-0112HIGHya12  -", "(?<country>[A-Z]{2})(?<number>[0-9]+)", " "], "want": "I -0112HIGHya12  -"}
+{"fn": "rewrite", "args": ["7,INV-é7DE76", "^INV-[0-9]+$", "-$$"], "want": "7,INV-é7DE76"}
+{"fn": "rewrite", "args": ["", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?", " 1$day"], "want": ""}
+{"fn": "rewrite", "args": ["", "^INV", "$$$$$$ "], "want": ""}
+{"fn": "rewrite", "args": ["\n2026-012026-01yINV+FRaaababcd", "(?<key>[a-z]+)=(?<value>[^ ;]*)", "$$${key}$value"], "want": "\n2026-012026-01yINV+FRaaababcd"}
+{"fn": "rewrite", "args": ["FRaa", "[0-9]$", "$$ $$"], "want": "FRaa"}
+{"fn": "rewrite", "args": ["abcINV-cFRHIGH\nINV-FRaaab", "(?<a>x)?(?<b>y)", "1$$$a"], "want": "abcINV-cFRHIGH\nINV-FRaaab"}
+{"fn": "rewrite", "args": ["aababa  babcd", "\\s+", "é$$"], "want": "aababaé$babcd"}
+{"fn": "rewrite", "args": ["", "(?<first>[a-zé]+) (?<last>[a-zé]+)", "$last"], "want": ""}
+{"fn": "rewrite", "args": ["éINV-2026-01-02\nDE76DE76€$key=v;😀ab€\t", "\\d{4}-\\d{2}-\\d{2}", "$$x$$"], "want": "éINV-$x$\nDE76DE76€$key=v;😀ab€\t"}
+{"fn": "rewrite", "args": [",b", "[^a-zA-Z0-9]+", ""], "want": "b"}
+{"fn": "rewrite", "args": ["INV-  aaabaabkey=vx", "(?<all>(?<head>a+)(?<tail>b*))", ""], "want": "INV-  key=vx"}
+{"fn": "rewrite", "args": ["@\t2026-01Urgent<a@b>xabjo2026-01", "(?i)urgent|high", "$$$$"], "want": "@\t2026-01$$<a@b>xabjo2026-01"}
+{"fn": "rewrite", "args": ["", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?", "x${d}$w"], "want": ""}
+{"fn": "rewrite", "args": [" joDE76zoéab-\t\n+", "é+|€", "$$"], "want": " joDE76zo$ab-\t\n+"}
+{"fn": "rewrite", "args": ["abcdzoé12", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?", "-${dec}"], "want": "abcdzoé-"}
+{"fn": "rewrite", "args": ["ab=FRéUrgent,=-$2026-01.,zoé2026-01", "a.c", ""], "want": "ab=FRéUrgent,=-$2026-01.,zoé2026-01"}
+{"fn": "rewrite", "args": ["", "<(?<mail>[^>]+)>", "$mail$$$$"], "want": ""}
+{"fn": "rewrite", "args": ["abcdINV-<a@b>joabcab2026-01-02ab.", "(?s)a.c", "$$"], "want": "$dINV-<a@b>jo$ab2026-01-02ab."}
+{"fn": "rewrite", "args": ["aab", "(?<country>[A-Z]{2})(?<number>[0-9]+)", "${country}x"], "want": "aab"}
+{"fn": "rewrite", "args": ["7", "(?m)^INV", ""], "want": "7"}
+{"fn": "rewrite", "args": ["c.+bb€2026-01,.key=v\tkey=vzoéUrgent", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?", "$$${month}é"], "want": "c.+bb€$01é,.key=v\tkey=vzoéUrgent"}
+{"fn": "rewrite", "args": ["abcababc<a@b>", "[A-Z]{2}[0-9]{2}", " $$$$"], "want": "abcababc<a@b>"}
+{"fn": "rewrite", "args": ["y@ key=v+INV", "(?<key>[a-z]+)=(?<value>[^ ;]*)", "$value$key"], "want": "y@ v+INVkey"}
+{"fn": "rewrite", "args": ["\tzoéINV7Urgent;", "\\$[0-9]+", ""], "want": "\tzoéINV7Urgent;"}
+{"fn": "rewrite", "args": ["joHIGHFRcckey=v@zoé@777.com=", "(?<a>x)?(?<b>y)", "$b"], "want": "joHIGHFRcckey=v@zoé@777.com="}
+{"fn": "rewrite", "args": ["UrgentabcINV-abc", "\\bab\\b", ""], "want": "UrgentabcINV-abc"}
+{"fn": "rewrite", "args": [",abcd.2026-01-02@2026-01-02aaab,+", "(?<first>[a-zé]+) (?<last>[a-zé]+)", "${last}}"], "want": ",abcd.2026-01-02@2026-01-02aaab,+"}
+{"fn": "rewrite", "args": ["abaab@\n", "x?y", ""], "want": "abaab@\n"}
+{"fn": "rewrite", "args": ["$.", "a{2,3}?b", "$$$$$$-"], "want": "$."}
+{"fn": "rewrite", "args": ["ababcd2026-01-02a+<a@b>jo€jo", "(?<all>(?<head>a+)(?<tail>b*))", "é$$$head"], "want": "é$aé$acd2026-01-02é$a+<é$a@b>jo€jo"}
+{"fn": "rewrite", "args": ["cabc", "(ab|a)(c|bcd)?", "xx$$$$"], "want": "cxx$$"}
+{"fn": "rewrite", "args": ["c", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?", ""], "want": ""}
+{"fn": "rewrite", "args": ["", "\\.[a-z]{2,4}\\b", ""], "want": ""}
+{"fn": "rewrite", "args": ["DE76,  $😀@", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?", "$sign"], "want": "DE,  $😀@"}
+{"fn": "rewrite", "args": ["c<a@b>", "[a-z]+@[a-z]+", " "], "want": "c< >"}
+{"fn": "rewrite", "args": ["   jo;key=v😀a\t\n-Urgentabab ", "<(?<mail>[^>]+)>", "$mail${mail}$$$mail"], "want": "   jo;key=v😀a\t\n-Urgentabab "}
+{"fn": "rewrite", "args": ["abcFRkey=vy key=v+=abcdababcy<a@b>\t", "[0-9]+", "$$$$$$"], "want": "abcFRkey=vy key=v+=abcdababcy<a@b>\t"}
+{"fn": "rewrite", "args": ["12b", "(?<country>[A-Z]{2})(?<number>[0-9]+)", "${country}$$$country-"], "want": "12b"}
+{"fn": "rewrite", "args": ["ab;Urgent;", "^INV-[0-9]+$", "é$$}$$"], "want": "ab;Urgent;"}
+{"fn": "rewrite", "args": ["7<a@b>FRyHIGH,y$-.com.com$cc", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?", ""], "want": "7<a@b>FRyHIGH,y$-.com.com$cc"}
+{"fn": "rewrite", "args": ["", "^INV", "$$$$"], "want": ""}
+{"fn": "rewrite", "args": ["+", "(?<key>[a-z]+)=(?<value>[^ ;]*)", "${key}$$$$"], "want": "+"}
+{"fn": "rewrite", "args": ["INVéaaabab", "[0-9]$", "$$"], "want": "INVéaaabab"}
+{"fn": "rewrite", "args": ["c  ", "(?<a>x)?(?<b>y)", "$a$b$$"], "want": "c  "}
+{"fn": "rewrite", "args": ["<a@b>+ a", "\\s+", "}$${"], "want": "<a@b>+}${a"}
+{"fn": "rewrite", "args": [".é\n\n😀+FR \n", "(?<first>[a-zé]+) (?<last>[a-zé]+)", "x--"], "want": ".é\n\n😀+FR \n"}
+{"fn": "rewrite", "args": ["12\nDE76", "\\d{4}-\\d{2}-\\d{2}", "$$$$$$"], "want": "12\nDE76"}
+{"fn": "rewrite", "args": ["+=;", "[^a-zA-Z0-9]+", "$$}x"], "want": "$}x"}
+{"fn": "rewrite", "args": [",", "(?<all>(?<head>a+)(?<tail>b*))", "$head$head$all"], "want": ","}
+{"fn": "rewrite", "args": ["<a@b>2026-012026-01,Urgentabcx ", "(?i)urgent|high", ""], "want": "<a@b>2026-012026-01,abcx "}
+{"fn": "rewrite", "args": ["@aab", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?", "$w ${d}$$"], "want": "@aab $"}
+{"fn": "rewrite", "args": ["HIGH7abc<a@b>2026-01-02DE7612joINV", "é+|€", "1{$$"], "want": "HIGH7abc<a@b>2026-01-02DE7612joINV"}
+{"fn": "rewrite", "args": ["\tzoé2026-01-02<a@b>2026-01<a@b>.INVc7.com$=@", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?", "$$$dec$sign"], "want": "\tzoé$$-$-<a@b>$$-<a@b>.INVc$.com$=@"}
+{"fn": "rewrite", "args": ["2026-01-02", "a.c", "$$}{"], "want": "2026-01-02"}
+{"fn": "rewrite", "args": ["y\t=y2026-01-02=", "<(?<mail>[^>]+)>", "$mail${mail}$mail$mail"], "want": "y\t=y2026-01-02="}
+{"fn": "rewrite", "args": ["INV-", "(?s)a.c", "$$$$$$é"], "want": "INV-"}
+{"fn": "rewrite", "args": ["<a@b>aaabINV+", "(?<country>[A-Z]{2})(?<number>[0-9]+)", "$$$$$number$country"], "want": "<a@b>aaabINV+"}
+{"fn": "rewrite", "args": ["DE76-2026-01=", "(?m)^INV", ""], "want": "DE76-2026-01="}
+{"fn": "rewrite", "args": ["😀,  @\n key=vb2026-01-02", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?", ""], "want": "😀,  @\n key=vb"}
+{"fn": "rewrite", "args": ["", "[A-Z]{2}[0-9]{2}", "{$$-}"], "want": ""}
+{"fn": "rewrite", "args": ["$ <a@b>key=v", "(?<key>[a-z]+)=(?<value>[^ ;]*)", "$$$value-$key"], "want": "$ <a@b>$v-key"}
+{"fn": "rewrite", "args": ["", "\\$[0-9]+", "x1"], "want": ""}
+{"fn": "rewrite", "args": ["", "(?<a>x)?(?<b>y)", "$$${a}$b"], "want": ""}
+{"fn": "rewrite", "args": ["FRy.12abUrgent", "\\bab\\b", ""], "want": "FRy.12abUrgent"}
+{"fn": "rewrite", "args": ["@ ", "(?<first>[a-zé]+) (?<last>[a-zé]+)", "$$$$$$"], "want": "@ "}
+{"fn": "rewrite", "args": ["aaab", "x?y", "$$"], "want": "aaab"}
+{"fn": "rewrite", "args": ["", "a{2,3}?b", ""], "want": ""}
+{"fn": "rewrite", "args": ["\n€😀.com  7abcaaabb", "(?<all>(?<head>a+)(?<tail>b*))", "${tail}1${tail}"], "want": "\n€😀.com  7b1bcbb1bb"}
+{"fn": "rewrite", "args": ["€ abcbHIGH-", "(ab|a)(c|bcd)?", "$$x{$$"], "want": "€ $x{$bHIGH-"}
+{"fn": "rewrite", "args": ["+\n=aé12", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?", "é-$w"], "want": "+\n=é-aéé-"}
+{"fn": "rewrite", "args": ["@FRabcd", "\\.[a-z]{2,4}\\b", ""], "want": "@FRabcd"}
+{"fn": "rewrite", "args": ["12;y=FR;", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?", "${dec}$$$int"], "want": "$12;y=FR;"}
+{"fn": "rewrite", "args": ["HIGH", "[a-z]+@[a-z]+", "$$"], "want": "HIGH"}
+{"fn": "rewrite", "args": ["\t", "<(?<mail>[^>]+)>", ""], "want": "\t"}
+{"fn": "rewrite", "args": ["122026-01-02\n.coméDE76€zoé2026-01", "[0-9]+", "$$$$$$"], "want": "$$$-$$$-$$$\n.coméDE$$$€zoé$$$-$$$"}
+{"fn": "rewrite", "args": ["-2026-01abc", "(?<country>[A-Z]{2})(?<number>[0-9]+)", "}$$"], "want": "-2026-01abc"}
+{"fn": "rewrite", "args": ["jo", "^INV-[0-9]+$", "é$$$$$$"], "want": "jo"}
+{"fn": "rewrite", "args": [" 2026-01-02€Urgent", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?", "$$$day${month}"], "want": " $0201€Urgent"}
+{"fn": "rewrite", "args": ["b€", "^INV", "}$$$$$$"], "want": "b€"}
+{"fn": "rewrite", "args": ["abUrgentc=y.com12é7x.DE76€@", "(?<key>[a-z]+)=(?<value>[^ ;]*)", "$$"], "want": "abU$"}
+{"fn": "rewrite", "args": ["xcabcd2026-01", "[0-9]$", ""], "want": "xcabcd2026-0"}
+{"fn": "rewrite", "args": ["😀c.comy", "(?<a>x)?(?<b>y)", "${b}$$$a$$"], "want": "😀c.comy$$"}
+{"fn": "rewrite", "args": ["aaababcUrgent", "\\s+", "$$$$$$"], "want": "aaababcUrgent"}
+{"fn": "rewrite", "args": ["jo12", "(?<first>[a-zé]+) (?<last>[a-zé]+)", "$$${first}$$"], "want": "jo12"}
+{"fn": "rewrite", "args": ["FRy+7 é", "\\d{4}-\\d{2}-\\d{2}", "é$$$$"], "want": "FRy+7 é"}
+{"fn": "rewrite", "args": ["<a@b>azoé", "[^a-zA-Z0-9]+", "é"], "want": "éaébéazoé"}
+{"fn": "rewrite", "args": ["HIGH", "(?<all>(?<head>a+)(?<tail>b*))", "${head}$$"], "want": "HIGH"}
+{"fn": "rewrite", "args": ["abbabcd", "(?i)urgent|high", ""], "want": "abbabcd"}
+{"fn": "rewrite", "args": ["c\t2026-01Urgent", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?", "$w$w$w"], "want": "ccc\t-Urgentrgentrgent"}
+{"fn": "rewrite", "args": ["", "é+|€", "{$$x$$"], "want": ""}
+{"fn": "rewrite", "args": ["aaaab,-", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?", "$$"], "want": "aaaab,-"}
+{"fn": "rewrite", "args": ["<a@b>\t", "a.c", "$$é"], "want": "<a@b>\t"}
+{"fn": "rewrite", "args": ["zoéx@", "<(?<mail>[^>]+)>", "$mail${mail}"], "want": "zoéx@"}
+{"fn": "rewrite", "args": ["key=v.comc", "(?s)a.c", "$$-"], "want": "key=v.comc"}
+{"fn": "rewrite", "args": [",.comkey=v+aaaba2026-01-02+.com", "(?<country>[A-Z]{2})(?<number>[0-9]+)", "$number}$country"], "want": ",.comkey=v+aaaba2026-01-02+.com"}
+{"fn": "rewrite", "args": ["", "(?m)^INV", "x$$1-"], "want": ""}
+{"fn": "rewrite", "args": ["abcFR.com7jo;", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?", "$day"], "want": "abcFR.com7jo;"}
+{"fn": "rewrite", "args": ["x12<a@b>FR", "[A-Z]{2}[0-9]{2}", "$$xx$$"], "want": "x12<a@b>FR"}
+{"fn": "rewrite", "args": ["2026-01-02aaab\nFR", "(?<key>[a-z]+)=(?<value>[^ ;]*)", "${value}$$"], "want": "2026-01-02aaab\nFR"}
+{"fn": "rewrite", "args": ["", "\\$[0-9]+", "$${$$$$"], "want": ""}
+{"fn": "rewrite", "args": ["yUrgentb", "(?<a>x)?(?<b>y)", "}"], "want": "}Urgentb"}
+{"fn": "rewrite", "args": [";jo$éabDE76Urgentababcdabc\tx2026-0112", "\\bab\\b", ""], "want": ";jo$éabDE76Urgentababcdabc\tx2026-0112"}
+{"fn": "rewrite", "args": ["", "(?<first>[a-zé]+) (?<last>[a-zé]+)", "-$$$last"], "want": ""}
+{"fn": "rewrite", "args": [",y.DE76aaabUrgent", "x?y", "$$-"], "want": ",$-.DE76aaabUrgent"}
+{"fn": "rewrite", "args": ["INVyab", "a{2,3}?b", "}"], "want": "INVyab"}
+{"fn": "rewrite", "args": [".com;cabc", "(?<all>(?<head>a+)(?<tail>b*))", "x"], "want": ".com;cxc"}
+{"fn": "rewrite", "args": ["b2026-01aaabé,DE76ababzoé", "(ab|a)(c|bcd)?", ""], "want": "b2026-01é,DE76zoé"}
+{"fn": "rewrite", "args": ["key=v<a@b>abca", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?", ""], "want": "=<@>"}
+{"fn": "rewrite", "args": ["; abc", "\\.[a-z]{2,4}\\b", "-$$$$"], "want": "; abc"}
+{"fn": "rewrite", "args": ["cINVFR2026-01-02;,aaabkey=vxUrgent=€.,", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?", "-${sign}-"], "want": "cINVFR--------;,aaabkey=vxUrgent=€.,"}
+{"fn": "rewrite", "args": ["$ $@\t-xkey=v-7ab2026-01-02;key=v", "[a-z]+@[a-z]+", "$$"], "want": "$ $@\t-xkey=v-7ab2026-01-02;key=v"}
+{"fn": "rewrite", "args": ["=\ny.com.com=\nDE76HIGH", "<(?<mail>[^>]+)>", "$mail${mail}"], "want": "=\ny.com.com=\nDE76HIGH"}
+{"fn": "rewrite", "args": ["7", "[0-9]+", "$$$$"], "want": "$$"}
+{"fn": "rewrite", "args": ["yaab", "(?<country>[A-Z]{2})(?<number>[0-9]+)", " $country$$${country}"], "want": "yaab"}
+{"fn": "rewrite", "args": ["bab  INV-aaabaaabab-czoéHIGH @ab", "^INV-[0-9]+$", "$$x$$"], "want": "bab  INV-aaabaaabab-czoéHIGH @ab"}
+{"fn": "rewrite", "args": ["", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?", "${day}"], "want": ""}
+{"fn": "rewrite", "args": ["2026-01-022026-01=", "^INV", "$$$$"], "want": "2026-01-022026-01="}
+{"fn": "rewrite", "args": ["$abcdabcdé", "(?<key>[a-z]+)=(?<value>[^ ;]*)", "$$$$"], "want": "$abcdabcdé"}
+{"fn": "rewrite", "args": ["INVb12+aaab$", "[0-9]$", "x$$$$"], "want": "INVb12+aaab$"}
+{"fn": "rewrite", "args": ["DE76@", "(?<a>x)?(?<b>y)", "1$$$$"], "want": "DE76@"}
+{"fn": "rewrite", "args": ["<a@b>7", "\\s+", "-$$"], "want": "<a@b>7"}
+{"fn": "rewrite", "args": [" +.comx€FR$@  ", "(?<first>[a-zé]+) (?<last>[a-zé]+)", ""], "want": " +.comx€FR$@  "}
+{"fn": "rewrite", "args": ["-y+", "\\d{4}-\\d{2}-\\d{2}", "}}{$$"], "want": "-y+"}
+{"fn": "rewrite", "args": ["b", "[^a-zA-Z0-9]+", "$$"], "want": "b"}
+{"fn": "rewrite", "args": ["", "(?<all>(?<head>a+)(?<tail>b*))", "${head} $tail${tail}"], "want": ""}
+{"fn": "rewrite", "args": [",\tékey=v", "(?i)urgent|high", "$$$$}$$"], "want": ",\tékey=v"}
+{"fn": "rewrite", "args": ["2026-01aaabcabc.7\n-FR", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?", ""], "want": "-.\n-FR"}
+{"fn": "rewrite", "args": [".comFR  €@€INV--,€abyjoINV", "é+|€", ""], "want": ".comFR  @INV--,abyjoINV"}
+{"fn": "rewrite", "args": ["jo  ", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?", "${int}${dec}"], "want": "jo  "}
+{"fn": "rewrite", "args": [".com12", "a.c", "1$$-}"], "want": ".com12"}
+{"fn": "rewrite", "args": ["+Urgent", "<(?<mail>[^>]+)>", "${mail}${mail}x$$"], "want": "+Urgent"}
+{"fn": "rewrite", "args": ["key=vHIGH12<a@b>2026-01Urgentkey=vUrgent12aaab€Urgenté-", "(?s)a.c", " x-"], "want": "key=vHIGH12<a@b>2026-01Urgentkey=vUrgent12aaab€Urgenté-"}
+{"fn": "rewrite", "args": [".com\nyaaab7DE76INV-HIGHjo12abc+Urgentabcd", "(?<country>[A-Z]{2})(?<number>[0-9]+)", "$number$$"], "want": ".com\nyaaab776$INV-HIGHjo12abc+Urgentabcd"}
+{"fn": "rewrite", "args": ["=;+b$\njozoé$", "(?m)^INV", ""], "want": "=;+b$\njozoé$"}
+{"fn": "rewrite", "args": ["2026-01-02é<a@b>abcFR\t", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?", "$$x$$$year"], "want": "$x$2026é<a@b>abcFR\t"}
+{"fn": "rewrite", "args": ["key=vFR\tabcd", "[A-Z]{2}[0-9]{2}", "{$$$$"], "want": "key=vFR\tabcd"}
+{"fn": "rewrite", "args": ["", "(?<key>[a-z]+)=(?<value>[^ ;]*)", "$$${value}1"], "want": ""}
+{"fn": "rewrite", "args": ["7DE76\t", "\\$[0-9]+", "$$"], "want": "7DE76\t"}
+{"fn": "rewrite", "args": [".com2026-01-02aHIGHc12,7.", "(?<a>x)?(?<b>y)", "$a$a${b}$$"], "want": ".com2026-01-02aHIGHc12,7."}
+{"fn": "rewrite", "args": ["2026-01-02aaab", "\\bab\\b", "$$ "], "want": "2026-01-02aaab"}
+{"fn": "rewrite", "args": ["babcd12", "(?<first>[a-zé]+) (?<last>[a-zé]+)", ""], "want": "babcd12"}
+{"fn": "rewrite", "args": ["=", "x?y", "$$é$$$$"], "want": "="}
+{"fn": "rewrite", "args": ["abcd  $abc", "a{2,3}?b", ""], "want": "abcd  $abc"}
+{"fn": "rewrite", "args": ["", "(?<all>(?<head>a+)(?<tail>b*))", ""], "want": ""}
+{"fn": "rewrite", "args": ["\n.=  FRHIGH", "(ab|a)(c|bcd)?", "é{é"], "want": "\n.=  FRHIGH"}
+{"fn": "rewrite", "args": ["\nabczoé", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?", "-$d${d}"], "want": "\n-é"}
+{"fn": "rewrite", "args": ["  FRé", "\\.[a-z]{2,4}\\b", "1$${ "], "want": "  FRé"}
+{"fn": "rewrite", "args": ["", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?", "$int"], "want": ""}
+{"fn": "rewrite", "args": ["akey=vHIGHabcyabc;azoé,<a@b>;  ;", "[a-z]+@[a-z]+", "-"], "want": "akey=vHIGHabcyabc;azoé,<->;  ;"}
+{"fn": "rewrite", "args": ["FR;zoéa\t  Urgentjoaaab", "<(?<mail>[^>]+)>", "$$$mail}"], "want": "FR;zoéa\t  Urgentjoaaab"}
+{"fn": "rewrite", "args": ["key=vxabzoé+=", "[0-9]+", "-é$${"], "want": "key=vxabzoé+="}
+{"fn": "rewrite", "args": ["", "(?<country>[A-Z]{2})(?<number>[0-9]+)", "$country${country}"], "want": ""}
+{"fn": "rewrite", "args": ["12abcjo-  jo€<a@b>2026-01=<a@b>HIGH.INV-", "^INV-[0-9]+$", "$$-}$$"], "want": "12abcjo-  jo€<a@b>2026-01=<a@b>HIGH.INV-"}
+{"fn": "rewrite", "args": ["Urgent", "(?<year>\\d{4})-(?<month>\\d{2})(?:-(?<day>\\d{2}))?", "$$x${year}é"], "want": "Urgent"}
+{"fn": "rewrite", "args": [".é@😀éINVabé<a@b>", "^INV", "$$1x "], "want": ".é@😀éINVabé<a@b>"}
+{"fn": "rewrite", "args": ["INV- ", "(?<key>[a-z]+)=(?<value>[^ ;]*)", "$value$key"], "want": "INV- "}
+{"fn": "rewrite", "args": ["Urgent2026-01cc2026-01-027", "[0-9]$", "1$$"], "want": "Urgent2026-01cc2026-01-021$"}
+{"fn": "rewrite", "args": ["Urgent+", "(?<a>x)?(?<b>y)", "$b$$"], "want": "Urgent+"}
+{"fn": "rewrite", "args": [".com.\nINV$2026-01-02", "\\s+", "}"], "want": ".com.}INV$2026-01-02"}
+{"fn": "rewrite", "args": ["  zoé€FR+abckey=v. $\tabaaab  ", "(?<first>[a-zé]+) (?<last>[a-zé]+)", "${last}$first$$"], "want": "  zoé€FR+abckey=v. $\tabaaab  "}
+{"fn": "rewrite", "args": ["-.2026-01HIGH2026-01  ", "\\d{4}-\\d{2}-\\d{2}", "é$$"], "want": "-.2026-01HIGH2026-01  "}
+{"fn": "rewrite", "args": ["", "[^a-zA-Z0-9]+", ""], "want": ""}
+{"fn": "rewrite", "args": [";aabHIGH€DE76@", "(?<all>(?<head>a+)(?<tail>b*))", ""], "want": ";HIGH€DE76@"}
+{"fn": "rewrite", "args": ["+€ abINV-INV-abUrgentHIGH2026-01-02.comcDE76-", "(?i)urgent|high", ""], "want": "+€ abINV-INV-ab2026-01-02.comcDE76-"}
+{"fn": "rewrite", "args": ["zoé;key=vjoaaabjo;aab.", "(?:(?<d>[0-9]+)|(?<w>[a-z]+))€?", "$$$d${w}"], "want": "$zoé;$key=$vjoaaabjo;$aab."}
+{"fn": "rewrite", "args": ["xzoéabcd.comkey=v.12  ", "é+|€", "$$"], "want": "xzo$abcd.comkey=v.12  "}
+{"fn": "rewrite", "args": ["\n", "(?<sign>[-+])?(?<int>[0-9]+)(?:[.,](?<dec>[0-9]+))?", "$$${int}$int$dec"], "want": "\n"}
+{"fn": "rewrite", "args": ["", "a.c", " "], "want": ""}
+{"fn": "rewrite", "args": [".DE76y2026-01-02", "<(?<mail>[^>]+)>", "$mail$$${mail}$$"], "want": ".DE76y2026-01-02"}
