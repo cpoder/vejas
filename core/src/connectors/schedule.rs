@@ -423,8 +423,8 @@ pub(super) struct Schedule<'a> {
     said: bool,
     /// The unit's failures as the turn started.
     errors: u64,
-    /// The bus did not answer a calendar's start: when the unit started, and
-    /// when the record is asked for again.
+    /// The bus did not answer the start of a unit whose first turn is not at
+    /// once: when the unit started, and when the record is asked for again.
     unasked: Option<(u64, Instant)>,
 }
 
@@ -459,7 +459,7 @@ impl<'a> Schedule<'a> {
         let unkept = matches!(kept, Ok(None));
         let last = kept.unwrap_or_else(|why| {
             schedule.unanswered(&why);
-            if schedule.at.is_some() {
+            if schedule.at.is_some() || first == First::AfterAnInterval {
                 schedule.unasked = Some((started, Instant::now()));
             }
             None
@@ -529,6 +529,8 @@ impl<'a> Schedule<'a> {
         self.unasked = None;
         match (record, &mut self.at) {
             (Some(last), Some(at)) => at.from(i64::try_from(last).unwrap_or(i64::MAX)),
+            // an interval that asks waits for its first turn
+            (Some(last), None) => self.next = when(Some(last), now_ms(), self.interval, First::AfterAnInterval),
             _ => self.keep(started),
         }
         self.show();

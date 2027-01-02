@@ -455,6 +455,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   written anew.
 - **A page of `http-poll` that the bus stored ends its turn**, at a calendar's
   time too, when the bus made it wait.
+- **A timer by interval whose start gets no answer from the bus asks for its
+  record again,** until the bus gives it or a tick is sent: a tick that fell due
+  while nothing ran then goes.
 - `kafka-in` says where it starts at a first start on a topic, and `mqtt-in`
   says when the broker has no session for it.
 - **A `kafka-in` partition held at a record** sends that record again at each

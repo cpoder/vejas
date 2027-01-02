@@ -417,11 +417,17 @@ fn what_is_left_aside_is_in_the_record() {
 /// A bus that answers only after the start has stopped waiting for it: what it
 /// says then holds, and "no record" is kept as of the start.
 fn silent_at_the_start(kept: Option<u64>) -> (Option<u64>, u64, Value) {
+    let record = kept.map(|due| json!({"due": due, "calendar": "0 0 1 1 * UTC"}));
+    silent(record, yearly(), First::AtOnce)
+}
+
+/// The same for a unit of this beat, and the record that the bus has.
+fn silent(kept: Option<Value>, beat: Beat, first: First) -> (Option<u64>, u64, Value) {
     let server = Server::start();
     let ctx = unit();
     open_offset_store(&server.js).unwrap();
-    if let Some(due) = kept {
-        put(&server, json!({"due": due, "calendar": "0 0 1 1 * UTC"}));
+    if let Some(kept) = kept {
+        put(&server, kept);
     }
     let pid = server.pid().to_string();
     let signal = move |name: &str| assert!(std::process::Command::new("kill").args([name, &pid]).status().unwrap().success());
@@ -442,7 +448,7 @@ fn silent_at_the_start(kept: Option<u64>) -> (Option<u64>, u64, Value) {
         thread::sleep(Duration::from_secs(20));
         running.store(false, std::sync::atomic::Ordering::SeqCst);
     });
-    let mut schedule = Schedule::open(&ctx, &server.js, yearly(), First::AtOnce);
+    let mut schedule = Schedule::open(&ctx, &server.js, beat, first);
     opened.store(true, std::sync::atomic::Ordering::SeqCst);
     let due = schedule.wait();
     bus.join().unwrap();
@@ -464,4 +470,45 @@ fn no_record_is_kept_as_of_the_start() {
     assert_eq!(due, None);
     let kept = record["due"].as_u64().unwrap();
     assert!(kept >= started && kept < started + 1_000, "{record}");
+}
+
+const HOUR_MS: u64 = 3_600_000;
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_timer_takes_the_beat_of_a_record_that_a_silent_bus_gives_late() {
+    let old = now_ms() - 2 * HOUR_MS - HOUR_MS / 2;
+    let record = json!({"due": old, "manifest": unit().host.manifest().to_string()});
+    let (due, started, _) = silent(Some(record), Beat::from(3600), First::AfterAnInterval);
+    // the tick that fell due while nothing ran, on the beat of the record
+    assert_eq!(due, Some(old + 2 * HOUR_MS), "started at {started}");
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_timer_with_no_record_is_kept_as_of_the_start() {
+    let (due, started, record) = silent(None, Beat::from(3600), First::AfterAnInterval);
+    assert_eq!(due, None);
+    let kept = record["due"].as_u64().unwrap();
+    assert!(kept >= started && kept < started + 1_000, "{record}");
+}
+
+#[test]
+#[ignore = "starts a nats-server"]
+fn a_turn_ends_the_question_for_the_record() {
+    let server = Server::start();
+    let ctx = unit();
+    open_offset_store(&server.js).unwrap();
+    let old = now_ms() - 2 * HOUR_MS;
+    put(&server, json!({"due": old, "manifest": ctx.host.manifest().to_string()}));
+    let signal = |name: &str| assert!(std::process::Command::new("kill").args([name, &server.pid().to_string()]).status().unwrap().success());
+    signal("-STOP");
+    let mut schedule = Schedule::open(&ctx, &server.js, Beat::from(2), First::AfterAnInterval);
+    let due = schedule.wait().unwrap();
+    schedule.done(due);
+    let next = schedule.next;
+    signal("-CONT");
+    thread::sleep(Duration::from_secs(2));
+    schedule.ask_again();
+    assert_eq!((schedule.next, schedule.last), (next, Some(due)));
 }

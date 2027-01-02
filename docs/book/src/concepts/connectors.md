@@ -56,7 +56,9 @@ the schedule holds over a new name too.
 - A clock set back puts the next turn one interval away at most.
 - When `<stream>_OFFSETS` does not answer, a start waits for it, 30 s at most,
   as for a bus that starts beside the runtime. Past that, and while the unit
-  runs, the turns go on and the log says so once.
+  runs, the turns go on and the log says so once. A timer by interval whose
+  start got no answer asks for the record again until the bus gives it or a turn
+  is over, as a calendar does: a tick that fell due while nothing ran goes then.
 
 ### At the times of a calendar
 
