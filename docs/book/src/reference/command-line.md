@@ -58,7 +58,10 @@ wrong [file of clients](../guides/expose-an-api.md#who-may-call) is one refused
 more.
 
 A secret is not read, so what needs one is not judged: the names of the
-settings are checked, and the values that are written out. Give the command
+settings are checked, and the values that are written out, with what a connector
+refuses from them alone, as `READY` beside `SETTLE_SECS`. A rule that reads a
+value that is computed, or a secret, is left to the start of its unit, and so is
+what needs a file or a system. Give the command
 the `VEJAS_SUBJECT_ROOT` of the deployment when it is not `vx`.
 
 **Before an upgrade**, run it with the new image on the workspace:

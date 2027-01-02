@@ -1,5 +1,6 @@
 //! mqtt-in and mqtt-out: a hand-rolled synchronous MQTT 3.1.1 client (ADR-0025).
 
+use crate::connectors::manifest::Rule;
 use std::net::ToSocketAddrs as _;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -107,12 +108,18 @@ fn mqtt_client_id(ctx: &Ctx) -> String {
         .unwrap_or_else(|| format!("vejas-{}", ctx.place.replace([':', '.'], "-")))
 }
 
+fn tls_refused(config: &Config) -> Result<(), String> {
+    trust::refused(config, config.switch("TLS"), "TLS = true: without it")
+}
+
+pub(super) const RULES: &[Rule] = &[Rule { reads: &["TLS", "CA", "CLIENT_CERT", "CLIENT_KEY"], of: tls_refused }];
+
 /// The settings that a connection over TLS reads, or None with `TLS = false`.
 /// An error when what they say is wrong, or their files cannot be read as the
 /// unit starts.
 fn mqtt_tls(config: &Config) -> Result<Option<&Config>, String> {
     let tls = config.switch("TLS");
-    trust::refused(config, tls, "TLS = true: without it")?;
+    tls_refused(config)?;
     if !tls {
         return Ok(None);
     }

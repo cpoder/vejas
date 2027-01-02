@@ -28,7 +28,8 @@ use vejas_connector::settings::{setting, text, Kind, Setting, DAY_MS};
 use super::session::{Login, Pace, Program};
 use super::wire::shown_end;
 use super::{Opens, Sftp};
-use crate::connectors::folder::as_written;
+use crate::connectors::folder::{as_written, path_of};
+use crate::connectors::manifest::Rule;
 use crate::connectors::process::{in_memory, output_within, Group, KEPT};
 use crate::connectors::Config;
 
@@ -212,6 +213,75 @@ fn secret(config: &Config) -> Result<Secret, String> {
     }
 }
 
+fn user_of(config: &Config) -> Result<String, String> {
+    let user = config.str("USERNAME").ok_or("USERNAME is needed: the user that logs in to the server")?;
+    // what ssh refuses in a name, and what its version 10 puts something else for
+    let odd = |c: char| c.is_control() || "'`\";&<>|(){}%".contains(c);
+    if user.is_empty() || user.starts_with('-') || user.contains(odd) {
+        return Err("USERNAME is empty, begins with -, or holds what ssh takes in no name: a control character or one of ' ` \" ; & < > | ( ) { } %".into());
+    }
+    Ok(user)
+}
+
+/// What `HOST_KEY` holds, when it is given.
+fn keys_of(config: &Config) -> Option<String> {
+    config.str("HOST_KEY").filter(|keys| !keys.trim().is_empty())
+}
+
+/// The lines of known hosts for `HOST_KEY`, which a server is not called
+/// without.
+fn known_of(config: &Config, place: &Place) -> Result<String, String> {
+    let keys = keys_of(config).ok_or("HOST_KEY is needed, the server's public key: the connector test without it says which keys the server shows")?;
+    known_hosts(&place.known_as(), &keys)
+}
+
+/// The server of `URL`; None when it names a folder of this machine.
+fn server_of(config: &Config) -> Result<Option<Place>, String> {
+    let url = config.need("URL")?;
+    #[cfg(test)]
+    if super::server_tests::is_one(&url) {
+        return Ok(None);
+    }
+    url.starts_with(SCHEME).then(|| place(&url)).transpose()
+}
+
+/// What the folder that `URL` names is refused for, of this machine or of a
+/// server.
+pub(in crate::connectors) const RULES: &[Rule] = &[
+    Rule {
+        reads: &["URL"],
+        of: |config| {
+            let url = config.need("URL")?;
+            #[cfg(test)]
+            if super::server_tests::is_one(&url) {
+                return Ok(());
+            }
+            if url.starts_with(SCHEME) { place(&url).map(drop) } else { path_of(&url).map(drop) }
+        },
+    },
+    Rule {
+        reads: &["URL", "USERNAME", "PASSWORD", "KEY", "KEY_PASSWORD", "HOST_KEY", "TIMEOUT_MS"],
+        of: |config| match config.need("URL")?.starts_with("file://") {
+            true => refused(config),
+            false => Ok(()),
+        },
+    },
+    Rule { reads: &["URL", "USERNAME"], of: |config| server_of(config)?.map_or(Ok(()), |_| user_of(config).map(drop)) },
+    Rule {
+        reads: &["URL", "PASSWORD", "KEY", "KEY_PASSWORD"],
+        of: |config| server_of(config)?.map_or(Ok(()), |_| secret(config).map(drop)),
+    },
+    // One that is not given is refused by the run alone: such a file is written
+    // and tested first, as its test shows the server's keys ([`compared`]).
+    Rule {
+        reads: &["URL", "HOST_KEY"],
+        of: |config| match server_of(config)?.zip(keys_of(config)) {
+            Some((place, keys)) => known_hosts(&place.known_as(), &keys).map(drop),
+            None => Ok(()),
+        },
+    },
+];
+
 /// A login to a server.
 pub(super) struct Ssh {
     place: Place,
@@ -228,16 +298,9 @@ pub(super) struct Ssh {
 impl Ssh {
     pub(super) fn of(config: &Config) -> Result<Ssh, String> {
         let place = place(&config.need("URL")?)?;
-        let user = config.str("USERNAME").ok_or("USERNAME is needed: the user that logs in to the server")?;
-        // what ssh refuses in a name, and what its version 10 puts something else for
-        let odd = |c: char| c.is_control() || "'`\";&<>|(){}%".contains(c);
-        if user.is_empty() || user.starts_with('-') || user.contains(odd) {
-            return Err("USERNAME is empty, begins with -, or holds what ssh takes in no name: a control character or one of ' ` \" ; & < > | ( ) { } %".into());
-        }
+        let user = user_of(config)?;
         let secret = secret(config)?;
-        let keys = config.str("HOST_KEY").filter(|keys| !keys.trim().is_empty());
-        let keys = keys.ok_or("HOST_KEY is needed, the server's public key: the connector test without it says which keys the server shows")?;
-        let known = known_hosts(&place.known_as(), &keys)?;
+        let known = known_of(config, &place)?;
         let limit = Duration::from_millis(config.whole("TIMEOUT_MS").unwrap_or(TIMEOUT_MS));
         let asks = OURS.clone().ok_or("the path of the runtime's own program is not known, and ssh asks it for the password")?;
         Ok(Ssh { place, user, secret, known, limit, program: "ssh".into(), asks })
@@ -412,7 +475,7 @@ fn another_key(said: &str) -> Option<String> {
 /// compares it.
 pub(in crate::connectors) fn compared(config: &Config) -> Result<(), String> {
     let url = config.need("URL")?;
-    if !url.starts_with(SCHEME) || config.str("HOST_KEY").is_some_and(|keys| !keys.trim().is_empty()) {
+    if !url.starts_with(SCHEME) || keys_of(config).is_some() {
         return Ok(());
     }
     Err(keys_shown(&place(&url)?, &"ssh-keyscan".into())?)

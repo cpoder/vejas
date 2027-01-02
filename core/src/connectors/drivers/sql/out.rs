@@ -236,7 +236,7 @@ impl Sink<'_> {
         let config = &ctx.config;
         let database = transaction::database(&config.need("URL")?)?;
         let (statements, list) = statements(&config.value("SQL").ok_or("SQL is needed")?)?;
-        trust::refused(config, config.switch("TLS"), "TLS: with TLS = false")?;
+        super::tls_refused(config)?;
         let field = statements.iter().flat_map(Statement::arguments).next().map(|(name, _)| name.to_string());
         let parts = parts(&statements);
         let sends = if ctx.body_alone() { Sends::Only(parts) } else { Sends::Parts(parts) };

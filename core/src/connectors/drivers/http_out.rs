@@ -1,5 +1,6 @@
 //! http-out: POSTs each message of a subject to a URL.
 
+use crate::connectors::manifest::Rule;
 use vejas_connector::{answer_text, summarize, Carries, Failed};
 
 use std::sync::LazyLock;
@@ -23,6 +24,11 @@ static HTTP_OUT: LazyLock<Vec<Setting>> = LazyLock::new(|| {
     ];
     joined(&[&own, trust::SETTINGS, OUTLET, HOLD])
 });
+
+pub(super) const RULES: &[Rule] = &[Rule {
+    reads: &["URL", "CA", "CLIENT_CERT", "CLIENT_KEY"],
+    of: |config| trust::refused_of(config, &[&config.need("URL")?]),
+}];
 
 impl Driver for HttpOut {
     fn kind(&self) -> &'static str {

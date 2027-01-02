@@ -61,6 +61,7 @@
 //! a copy of it, and each request in flight copies its records once more,
 //! 1 MB of them at most unless one record is larger alone.
 
+use crate::connectors::manifest::Rule;
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -121,6 +122,28 @@ const FRAME_BYTES: usize = 8 << 20;
 /// The header that carries the emit's id (point 5).
 pub(super) const EMIT_ID: &str = "Vejas-Emit-Id";
 
+/// SUBJECT, which the sink consumes.
+fn subject_of(config: &crate::connectors::Config) -> Result<String, String> {
+    let subject = config.need("SUBJECT")?;
+    if subject.is_empty() || subject.contains([' ', '\t', '\r', '\n']) || subject.split('.').any(str::is_empty) {
+        return Err(format!("SUBJECT {subject:?} is no subject to consume"));
+    }
+    Ok(subject)
+}
+
+fn holds_its_batch(config: &crate::connectors::Config) -> Result<(), String> {
+    match hold::holds(config)? {
+        true => Ok(()),
+        false => Err("kafka-out holds its batch while the cluster does not take it, and has no WHEN_DOWN = \"dead-letter\"".into()),
+    }
+}
+
+pub(in crate::connectors::drivers) const RULES: &[Rule] = &[
+    Rule { reads: &["TOPIC"], of: |config| super::topic_of(config).map(drop) },
+    Rule { reads: &["SUBJECT"], of: |config| subject_of(config).map(drop) },
+    Rule { reads: &["WHEN_DOWN"], of: holds_its_batch },
+];
+
 /// A unit's manifest, checked.
 pub(super) struct OutSettings {
     pub topic: String,
@@ -135,13 +158,8 @@ impl OutSettings {
     pub fn read(ctx: &Ctx) -> Result<OutSettings, String> {
         let config = &ctx.config;
         let topic = topic_of(config)?;
-        let subject = config.need("SUBJECT")?;
-        if subject.is_empty() || subject.contains([' ', '\t', '\r', '\n']) || subject.split('.').any(str::is_empty) {
-            return Err(format!("SUBJECT {subject:?} is no subject to consume"));
-        }
-        if !hold::holds(config)? {
-            return Err("kafka-out holds its batch while the cluster does not take it, and has no WHEN_DOWN = \"dead-letter\"".into());
-        }
+        let subject = subject_of(config)?;
+        holds_its_batch(config)?;
         let (compression, compression_name) = match config.need("COMPRESSION")?.as_str() {
             "none" => (Compression::NoCompression, "none"),
             "gzip" => (Compression::Gzip, "gzip"),
