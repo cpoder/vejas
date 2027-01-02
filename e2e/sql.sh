@@ -29,6 +29,8 @@
 #   - twenty calls at once with CONNECTIONS_MAX = 2 are all answered over two
 #     connections, which are closed once idle;
 #   - a value that reads like SQL is stored as it is;
+#   - a service that keeps its answers gives the rows of its first call until
+#     /reload, whatever became of them in the table;
 #   - a wrong password, a missing database and a server that is not there are
 #     said with their reason, and neither a password nor a database's address
 #     is in the log, the answers or the trace record;
@@ -128,6 +130,8 @@ service e2e_linger $AT/$DB e2e_writer e2e/right 'TIMEOUT_MS = 5000' 'DELAY_MS = 
   'READS = true' 'SQL = "select pg_sleep({secs}::float8)"'
 service e2e_read $AT/$DB e2e_writer e2e/right 'TIMEOUT_MS = 1500' 'READS = true' \
   'SQL = "select id, v from orders where id = {id}"'
+service e2e_kept $AT/$DB e2e_writer e2e/right 'READS = true' 'CACHE_SECS = 600' \
+  'SQL = "select v from orders where id = {id}"'
 service e2e_pool $AT/$DB e2e_pool e2e/right 'CONNECTIONS_MAX = 2' \
   'SQL = "insert into pool_calls select {n}::int from pg_sleep(0.2)"'
 service e2e_login $AT/$DB e2e_writer e2e/wrong 'SQL = "select 1 as one"'
@@ -160,6 +164,12 @@ flow e2e_one <<'V'
 api "GET /e2e/rows/{id}"
 
 respond 200, invoke e2e_read(id: id)
+V
+flow e2e_kept <<'V'
+# flow: e2e_kept
+api "GET /e2e/kept/{id}"
+
+respond 200, invoke e2e_kept(id: id)
 V
 flow e2e_add <<'V'
 # flow: e2e_add
@@ -305,6 +315,19 @@ GOT=$(post /api/e2e/rows "{\"id\": \"evil\", \"v\": \"$EVIL\"}")
 [[ "$GOT" == 200\ * ]] && [ "$(sql $DB "select v from orders where id = 'evil'")" = "$EVIL" ] \
   && ok "stored as it is: $EVIL" || ko "the value: $GOT"
 [ "$(sql $DB "select to_regclass('orders') is not null")" = t ] && ok "the table is there afterwards" || ko "the table is gone"
+
+# ---- an answer that is kept -------------------------------------------------
+
+echo "── a service that keeps its answers"
+sql $DB "insert into orders (id, v) values ('kept', 'first')"
+ONE=$(answer /api/e2e/kept/kept)
+sql $DB "update orders set v = 'second' where id = 'kept'"
+AGAIN=$(answer /api/e2e/kept/kept)
+[[ "$ONE" == 200\ *'"first"'* ]] && [ "$AGAIN" = "$ONE" ] \
+  && ok "the rows of the first call are given again: $AGAIN" || ko "first $ONE, then $AGAIN"
+curl -sf -o /dev/null -m 10 -X POST "$H/reload" || ko "no reload"
+THEN=$(answer /api/e2e/kept/kept)
+[[ "$THEN" == 200\ *'"second"'* ]] && ok "after /reload, what the table holds: $THEN" || ko "after /reload: $THEN"
 
 # ---- a login, a database and a server that are not ----------------------------
 

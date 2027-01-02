@@ -210,7 +210,7 @@ impl Engine {
     pub(super) fn acting_answer(
         &mut self,
         name: &str,
-        resolved: &str,
+        resolved: &Arc<str>,
         declared: &Declared,
         args: &Map<String, Value>,
         hop: Option<&crate::trace::Hop>,
@@ -238,7 +238,7 @@ impl Engine {
             Calls::Previews { left } => {
                 self.calls = Calls::Previews { left: self.one_call_less(left, name)? };
                 let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-                let answer = self.reach(name, declared, args, hop, false);
+                let answer = self.reach(name, resolved, declared, args, hop, false);
                 self.holds().tape.push_back(Taken::Answer { call: call(), at, answer: answer.clone() });
                 self.taken(answer)
             }
@@ -254,7 +254,7 @@ impl Engine {
                 // it gives is noted here, where no `catch` hides it
                 self.calls = Calls::Acts { left, acted: true };
                 self.holds().act = Some(call());
-                let answer = self.reach(name, declared, args, hop, true);
+                let answer = self.reach(name, resolved, declared, args, hop, true);
                 // a database answers with no status
                 let status = |answer: &Map<String, Value>| answer.get("status").and_then(Value::as_u64).and_then(|s| u16::try_from(s).ok());
                 self.holds().gave = Some(answer.as_ref().map(status).map_err(Failure::clone));
@@ -265,7 +265,7 @@ impl Engine {
                     return Err(self.meter.end(format!("a run acts once: {name} is not called")));
                 }
                 self.calls = Calls::Acts { left: self.one_call_less(left, name)?, acted: true };
-                let answer = self.reach(name, declared, args, hop, false);
+                let answer = self.reach(name, resolved, declared, args, hop, false);
                 self.taken(answer)
             }
             Calls::Made | Calls::Shown | Calls::Reads { .. } => unreachable!("no tape under these"),

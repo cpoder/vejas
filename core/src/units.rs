@@ -1983,6 +1983,8 @@ pub(crate) fn reload_answer(registry: &Registry, root: &Path) -> Value {
 fn reload_with_clients(registry: &Registry, root: &Path) -> (Counts, Option<Value>) {
     // a certificate renewed on disk is taken at every reload
     crate::tls::look();
+    // and no answer that was kept before is given again
+    crate::connectors::kept::table().empty();
     // first, so that a client taken out of the file is refused at once
     let api_clients = api_clients_reload();
     let counts = RELOADS.reload(|| {

@@ -23,14 +23,13 @@ pub fn reads(root: &str, filter: &str) -> Result<(), String> {
 }
 
 /// Whether a subject whose first characters are `start`, the rest not known
-/// yet, can be under the root.
+/// yet, can be published on: what is there already is under the root and keeps
+/// the rule of [`own`]. Its last token may go on.
 pub fn may_begin(root: &str, start: &str) -> Result<(), String> {
-    let head = format!("{root}.");
-    if start.starts_with(&head) || head.starts_with(start) {
-        Ok(())
-    } else {
-        Err(refused(start, &outside(root)))
+    if format!("{root}.").starts_with(start) {
+        return Ok(());
     }
+    wrong(root, &format!("{start}x"), false).map_or(Ok(()), |why| Err(refused(start, &why)))
 }
 
 /// A subject as an error shows it: its first 80 characters.
@@ -88,7 +87,12 @@ fn outside(root: &str) -> String {
 }
 
 fn check(root: &str, subject: &str, wildcards: bool) -> Result<(), String> {
-    let no = |why: &str| Err(refused(subject, why));
+    wrong(root, subject, wildcards).map_or(Ok(()), |why| Err(refused(subject, &why)))
+}
+
+/// What keeps `subject` from being one, if anything does.
+fn wrong(root: &str, subject: &str, wildcards: bool) -> Option<String> {
+    let no = |why: &str| Some(why.to_string());
     if subject.len() > MAX_BYTES {
         return no("a subject is 1024 bytes at most");
     }
@@ -107,7 +111,7 @@ fn check(root: &str, subject: &str, wildcards: bool) -> Result<(), String> {
             _ => {}
         }
     }
-    Ok(())
+    None
 }
 
 #[cfg(test)]
@@ -200,11 +204,14 @@ mod tests {
 
     #[test]
     fn a_start_that_can_still_be_under_the_root() {
-        for start in ["", "v", "vx", "vx.", "vx.region."] {
+        // the last token is not ended: what follows may make `*` a part of it
+        for start in ["", "v", "vx", "vx.", "vx.region.", "vx.region", "vx.*", "vx.a*b."] {
             assert_eq!(may_begin("vx", start), Ok(()), "{start:?}");
         }
-        for start in ["orders.", "vxa", "x"] {
+        for start in ["orders.", "vxa", "x", "vx.a b.", "vx..", "vx.a..b", "vx.*.", "vx.>.", "vx.a\t"] {
             assert!(may_begin("vx", start).is_err(), "{start:?}");
         }
+        let why = "\"vx.a b.\": a subject holds no white space nor control character";
+        assert_eq!(may_begin("vx", "vx.a b.").unwrap_err(), why);
     }
 }

@@ -111,6 +111,12 @@ Rules (`detect` units):
 - `vejas_requests_refused_total{unit,status}`: requests refused, by the status answered.
 - `vejas_signature_failures_total{unit,reason}`: requests refused for their signature.
 
+Services that [keep their answers](../concepts/composition.md#an-answer-that-is-kept),
+once one was asked; each instance counts its own:
+
+- `vejas_service_answers_total{service,from}`: answers of the service `package:service`, those that a call asked of its system (`from="system"`, failed calls too) and those given without one (`from="kept"`).
+- `vejas_service_kept_bytes`: what the kept answers of all services take; 0 when none is kept.
+
 The dead-letter queue, looked at every 30 s:
 
 - `vejas_dead_letter_queue_letters`: letters it holds.
@@ -530,7 +536,9 @@ no room for:
   of an invoked service with its `service`, the subject an `emit` sent to, the
   status a `respond` set, and where an invoked service started, the version of
   its source. `services` gives each service the run invoked, with that
-  version. A business-surface constant (`LIMIT = 500`) is left out, since
+  version. A service that answered from what it
+  [keeps](../concepts/composition.md#an-answer-that-is-kept) says how old that
+  answer was where it started, as `"kept": {"age_ms": 3200}`. A business-surface constant (`LIMIT = 500`) is left out, since
   every run assigns it the same way. A run keeps its first 192 steps and its
   last 64, and `{"skipped": n}` stands for the ones between.
 - A run that fails ends on the statement it failed on, which says

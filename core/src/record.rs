@@ -4069,13 +4069,21 @@ fn write_steps<'a>(out: &mut String, steps: &'a Steps, scrub: &Scrub, subjects: 
                 out.push_str(r#""version":"#);
                 json_string(out, version);
             }
+            What::Kept(version, age_ms) => {
+                out.push_str(r#""version":"#);
+                json_string(out, version);
+                // an age on the clock, which holds nothing of the event
+                out.push_str(r#","kept":{"age_ms":"#);
+                push_u64(out, *age_ms);
+                out.push('}');
+            }
             What::Caught(line) => {
                 out.push_str(r#""line":"#);
                 push_u64(out, u64::from(*line));
                 out.push_str(r#","caught":true"#);
             }
         }
-        if failed_at == Some(at) && !matches!(step.what, What::Enter(_)) {
+        if failed_at == Some(at) && !matches!(step.what, What::Enter(_) | What::Kept(..)) {
             out.push_str(r#","failed":true"#);
         }
         out.push('}');
@@ -5815,6 +5823,10 @@ mod tests {
         steps.set_failed();
         let r = rendered(&span(), Extras::new().steps(Some(steps)), &[]);
         assert_eq!(r["steps"], json!([{"service": "default:crm", "version": "0123456789abcdef"}]));
+        // a service that answered from what it keeps says how old that was
+        let steps = steps_of(vec![(Some("default:crm"), What::Kept("0123456789abcdef".into(), 3200))]);
+        let r = rendered(&span(), Extras::new().steps(Some(steps)), &[]);
+        assert_eq!(r["steps"], json!([{"service": "default:crm", "version": "0123456789abcdef", "kept": {"age_ms": 3200}}]));
         // no step, no field; steps carry no payload, so payloads off keeps them
         assert!(rendered(&span(), Extras::new().steps(Some(Steps::new())), &[]).get("steps").is_none());
         assert!(rendered(&span(), Extras::new(), &[]).get("steps").is_none());

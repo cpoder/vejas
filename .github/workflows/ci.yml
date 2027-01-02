@@ -250,6 +250,14 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # What would pass the line ships as a program of its own, or a decision
+      # moves the line
+      - name: The runtime keeps within 20 MB (ADR-0037)
+        run: |
+          size=$(stat -c %s core/target/release/vejas-runtime)
+          echo "$size bytes"
+          [ "$size" -le 20000000 ] || { echo "the runtime is over its 20 MB"; exit 1; }
+
       # In one process, sets in place go through a stream of gets
       # (core/src/secrets.rs), in a release build: there the gets come close
       # enough on each other's heels to keep the file shared from one to the
@@ -623,6 +631,8 @@ jobs:
         run: e2e/flow-owns-failures.sh
       - name: A flow says the shape of what it takes, and another is refused with every reason (ADR-0061)
         run: e2e/shape.sh
+      - name: A service that only reads keeps its answers for a while (ADR-0062)
+        run: e2e/answers-kept.sh
       - name: An emit the stream has no room for is waited for, one it never takes fails its run
         run: e2e/emit-stored.sh
       - name: An emit the bus has no room for is waited for, over reloads and stops (ADR-0040)

@@ -127,5 +127,12 @@ matches -F 'INTERVAL_SECS is a whole number, 1 to 31536000, not -1' < "$S/answer
   && ok "the answer is the reason" || ko "the answer is: $(cat "$S/answer")"
 [ "$(cat "$FILE")" = "$BEFORE" ] && ok "the file is as it was" || ko "the file was written"
 
+echo "── a service that keeps answers says that it only reads"
+mkdir -p "$R/services"
+printf 'driver "http-rpc"\nURL = "http://127.0.0.1:1/x"\nMETHOD = "GET"\nCACHE_SECS = 600\n' > "$R/services/rate.vjs"
+SAID=$("$BIN" check "$R" 2>&1)
+matches -F 'CACHE_SECS needs READS = true: an answer that is kept is a call that is not made' <<< "$SAID" \
+  && ok "CACHE_SECS without READS = true is refused" || ko "CACHE_SECS without READS = true is not refused"
+
 [ $fail -eq 0 ] && echo "SETTINGS HOLD" || echo "SETTINGS REGRESSION — do not ship"
 exit $fail

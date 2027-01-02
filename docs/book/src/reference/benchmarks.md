@@ -3,15 +3,16 @@
 Every number quoted in these docs is reproducible from
 [`bench/`](https://github.com/cpoder/vejas/tree/master/bench) — scripts, not
 claims. Machine of record: an 8-core dev machine under WSL2; run them on
-yours.
+yours. The first three rows are of January 2027, the others of August to
+December 2026.
 
 ## Current numbers
 
 | Metric | Value | Reproduce with |
 |---|---|---|
-| Cold start (spawn → healthz) | 11–13 ms | `bench/run.sh` |
-| Runtime RSS under load | 10 MB (38 MB with 50 live flows) | `bench/flow-only.sh`, `bench/multi-flow.sh` |
-| Binary / image | 11.2 MB / 40 MB to pull, 100 MB unpacked | release assets, `docker buildx imagetools inspect --raw` |
+| Cold start (spawn → healthz) | 35 ms | `bench/cold.py` |
+| Runtime RSS under load | 21 MB (86 MB with 50 flows, each with a backlog) | `bench/flow-only.sh`, `bench/multi-flow.sh 50` |
+| Binary | 19.3 MB | `ls -l core/target/release/vejas-runtime` |
 | e2e latency, uncongested (webhook→flow→sink) | **p50 2 ms, p99 3 ms** | `bench/paced.sh 20 15` |
 | e2e paced sustained ~1 900/s | p50 14 ms, p99 36 ms, 20 000/20 000 | `bench/paced.sh 2000 15` |
 | e2e saturated (32 conns) | ~4 900/s ingest, ~2 650/s delivered (sink-bound) | `bench/run.sh 15 32` |

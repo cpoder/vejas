@@ -947,6 +947,27 @@ function changeHtml(lines) {
 }
 const ago = ts => { const s = Math.max(0, Math.floor(Date.now() / 1000) - (ts || 0));
   return s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min` : `${Math.floor(s / 3600)} h`; };
+// (kept answers)
+// A span of time as a person writes it: the largest unit that says it whole.
+function howLong(secs) {
+  const unit = [[86400, 'day'], [3600, 'h'], [60, 'min']].find(([n]) => secs >= n && secs % n === 0);
+  if (!unit) return `${secs.toLocaleString('en-US')} s`;
+  const n = secs / unit[0];
+  return unit[1] === 'day' ? plural(n, 'day') : `${n} ${unit[1]}`;
+}
+// A step whose service answered from what it keeps (`CACHE_SECS`).
+const keptStep = ageMs => `no call: a kept answer, ${howLong(Math.floor(ageMs / 1000))} old`;
+// What the page of a service says of the answers it keeps, from its entry in
+// /topology: nothing for one that keeps none.
+function keptSentence(x) {
+  if (!x || typeof x.from_kept !== 'number') return '';
+  const kept = x.from_kept, calls = kept + x.from_system;
+  const said = `Its answers are kept${x.keeps_secs ? ` for ${howLong(x.keeps_secs)}` : ''}`;
+  if (!calls) return said + '.';
+  const n = v => v.toLocaleString('en-US');
+  return `${said}: ${n(kept)} of ${n(calls)} call${calls === 1 ? '' : 's'} since the start ${kept === 1 || calls === 1 ? 'was' : 'were'} answered so.`;
+}
+// (end of kept answers)
 // Evidence is the whole point of the queue: show it, below the change and as the
 // agent's own words, and if there is none say so plainly (approving blind is a
 // decision the operator should make on purpose).
@@ -2607,9 +2628,11 @@ async function pageService(view, r, hooks) {
   const ctx = makeCtx(s.file, 'service');
   hooks.ctx = ctx;
   const callers = callersOf(s);
-  const readsOnly = (S.topo.services || []).some(x => x.file === s.file && x.reads);
+  const said = (S.topo.services || []).find(x => x.file === s.file && x.reads);
+  const readsOnly = !!said;
   let html = `<div class="head"><h1>${esc(shortName(s.name))}</h1><span class="tag">service</span>${readsOnly ? '<span class="tag" title="Its call changes nothing at its system (READS = true)">reads only</span>' : ''}${s.pkg && s.pkg !== 'default' ? `<span class="tag">package ${esc(s.pkg)}</span>` : ''}
     <div class="actions"><button class="btn" type="button" data-act="open-code">${icon('code')}Open the code</button></div></div>
+    ${keptSentence(said) ? `<p class="lede">${esc(keptSentence(said))}</p>` : ''}
     <p class="lede">${callers.length ? `Called by ${orList(callers.map(f => `<a href="${hrefFlow(f.name)}">${esc(shortName(f.name))}</a>`), 'and')}.` : 'No flow calls it.'} It runs inside the flow that calls it, on that flow's event.</p>`;
   if (!shape.error) {
     for (const p of shape.reads || []) ctx.fields.add(p.split('.')[0]);
@@ -2933,7 +2956,8 @@ function traceHtml(view, ring) {
       const failed = st.failed === true ? ' <span class="bad">failed here</span>' : '';
       const caught = st.caught === true ? ' <span class="tag">failed here, the catch ran</span>' : '';
       const ind = st.service ? 'in' : '';
-      if (st.version) return `<div class="did ${ind}">into ${esc(st.service)} <span title="version ${esc(st.version)}">${esc(String(st.version).slice(0, 8))}</span></div>`;
+      const kept = st.kept && typeof st.kept.age_ms === 'number' ? `, ${keptStep(st.kept.age_ms)}` : '';
+      if (st.version) return `<div class="did ${ind}">into ${esc(st.service)} <span title="version ${esc(st.version)}">${esc(String(st.version).slice(0, 8))}</span>${kept}</div>`;
       const did = st.emit != null ? ` <span class="did">sent to ${esc(st.emit)}</span>` : st.respond != null ? ` <span class="did">answered ${esc(String(st.respond))}</span>` : '';
       return `<div class="${ind}${failed ? ' fail' : ''}"><span class="n">${esc(String(st.line))}</span>${esc(st.code || '')}${did}${failed}${caught}</div>`;
     }).join('');

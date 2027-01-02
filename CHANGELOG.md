@@ -53,6 +53,12 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   `e.code` says in a `catch` what the server refused. `READS = true` makes the
   transaction read only. A flow on the bus keeps its message while the database
   is down or refuses the login. See the guide "A database from a flow".
+- **A service that only reads can keep its answers for a while**:
+  `CACHE_SECS = 600` beside `READS = true`, in `http-rpc` and `sql-rpc`. Calls
+  that ask the same in that time are answered without calling the system. The
+  trace of a run, `/metrics` (`vejas_service_answers_total`,
+  `vejas_service_kept_bytes`), `/topology` and the panel say it. See "An answer
+  that is kept" in the book.
 - **A connector writes each message in a PostgreSQL database** (ADR-0058).
   `driver "sql-out"` runs the statements of its manifest for each message of a
   subject, without a flow. The messages that wait are written together, in one
@@ -253,6 +259,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 
 ### Changed
 
+- **The program is smaller: 19.3 MB**, 26.2 in 0.10.0, and the runtime takes about a
+  fifth less memory. It is built for size, and CI holds the 20 MB of ADR-0037. A
+  message costs it 12 to 13 % more instructions.
 - **The check refuses what a start refuses.** `vejas-runtime check`, the panel and
   the tools refuse what a connector refuses from its settings alone, as `READY`
   beside `SETTLE_SECS`, or a `CA` with `TLS = false`, where the file writes the
@@ -260,6 +269,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **A constant named `EVENT` is the shape of what a flow takes**: a file that
   gives that name another use does not load. Give the constant another name
   ([upgrading](https://vejas.dev/docs/guides/upgrading.html)).
+- **The start of a computed subject is looked at whole when the flow loads**: an
+  `emit f"vx.a b.{x}"` is refused as the same literal is. Each of its runs
+  failed.
 - **A service's answer is read by the charset that its `Content-Type` names**,
   where that is one of the encodings of `decode`, and no longer as UTF-8
   whatever it says. JSON in UTF-8 is read as before. A flow that calls a system

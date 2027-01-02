@@ -2,6 +2,7 @@
 # Multi-flow scaling: N copies of the bench flow, each on its own subject,
 # events spread across all of them — aggregate throughput and RSS vs N.
 #   bench/multi-flow.sh [flows] [events-total]     (needs the nats CLI)
+# BIN=<path> runs another binary.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -9,7 +10,7 @@ FLOWS="${1:-10}"
 N="${2:-40000}"
 PER=$(( N / FLOWS ))
 N=$(( PER * FLOWS ))
-BIN="core/target/release/vejas-runtime"
+BIN="${BIN:-core/target/release/vejas-runtime}"
 NATS_PORT=4227
 STORE=$(mktemp -d); ROOT=$(mktemp -d)
 trap 'kill $NATS_PID $RUNTIME_PID ${SUB_PIDS[@]:-} 2>/dev/null || true; rm -rf "$STORE" "$ROOT"' EXIT

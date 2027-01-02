@@ -1,7 +1,9 @@
-# Upgrade from 0.8
+# Upgrade
 
-This page is for a deployment that runs 0.8.0 and takes 0.10.0.
-Read it once before you start the new runtime.
+Most of this page is for a deployment that runs 0.8.0 and takes 0.10.0. One
+that runs 0.10.0 reads [the last
+part](#from-0100-to-the-next-release) alone. Read yours once before you start
+the new runtime.
 
 ## Before
 
@@ -242,7 +244,7 @@ A deploy that starts the new runtime while the former one still runs takes
    the stream, as far as the stream holds it, without raising those alerts
    again.
 3. **Upgrading again after that**, delete the key `places` before the new
-   release starts: `nats kv del <stream>_OFFSETS places`. Each source and rule
+   release starts: `nats kv del <stream>_OFFSETS places -f`. Each source and rule
    then goes on from where 0.10.0 left it. With the key, a file renamed since goes on
    from where the new release had stopped, and reads again what 0.10.0 read; a
    rule raises a second time the alerts of what it reads again.

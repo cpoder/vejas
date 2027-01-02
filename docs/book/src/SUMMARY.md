@@ -29,7 +29,7 @@
 - [Cluster & zero-downtime](guides/clustering.md)
 - [Three machines](guides/three-machines.md)
 - [Kubernetes](guides/kubernetes.md)
-- [Upgrade from 0.8](guides/upgrading.md)
+- [Upgrade](guides/upgrading.md)
 - [The rules view](guides/rules-view.md)
 - [Observability](guides/observability.md)
 - [A public demo, read only](guides/public-demo.md)

@@ -748,6 +748,8 @@ pub fn render(gauges: &[Gauge]) -> String {
         out.push_str(&format!("vejas_hold_probes_total{{unit=\"{}\"}} {}\n", esc(unit), u.probes));
     }
 
+    render_kept(&mut out, &crate::connectors::kept::table().counts());
+
     render_kafka(&mut out, &map);
 
     out.push_str("# HELP vejas_agent_calls_total Calls and requests on the agent's credential, by what became of them (ADR-0045).\n");
@@ -812,6 +814,22 @@ pub fn render(gauges: &[Gauge]) -> String {
         ));
     }
     out
+}
+
+/// The services that keep their answers (`CACHE_SECS`), those asked since the
+/// start, and what the table of all of them holds.
+fn render_kept(out: &mut String, services: &[(std::sync::Arc<str>, crate::connectors::kept::Counts)]) {
+    use std::fmt::Write as _;
+    out.push_str("# HELP vejas_service_answers_total Answers of a service that keeps them (CACHE_SECS), by where each came from: its system, or what is kept.\n");
+    out.push_str("# TYPE vejas_service_answers_total counter\n");
+    for (service, counts) in services {
+        for (from, n) in [("system", counts.made), ("kept", counts.given)] {
+            let _ = writeln!(out, "vejas_service_answers_total{{service=\"{}\",from=\"{from}\"}} {n}", esc(service));
+        }
+    }
+    out.push_str("# HELP vejas_service_kept_bytes What the answers that are kept take, those of all services together, in bytes.\n");
+    out.push_str("# TYPE vejas_service_kept_bytes gauge\n");
+    let _ = writeln!(out, "vejas_service_kept_bytes {}", services.iter().map(|(_, counts)| counts.bytes).sum::<usize>());
 }
 
 /// The kafka-in and kafka-out units' counts, each family for the units that
@@ -1579,6 +1597,24 @@ mod tests {
             .map(|line| line.chars().take_while(|c| c.is_ascii_lowercase() || *c == '_').collect())
             .collect();
         assert_eq!(written, listed, "docs/book/src/guides/observability.md, Every family");
+    }
+
+    #[test]
+    fn a_service_that_keeps_says_where_its_answers_came_from() {
+        let counts = |made, given, bytes| crate::connectors::kept::Counts { made, given, bytes };
+        let mut out = String::new();
+        render_kept(&mut out, &[("default:rate".into(), counts(2, 40, 100)), ("acme:label".into(), counts(1, 0, 20))]);
+        let series: Vec<&str> = out.lines().filter(|line| !line.starts_with('#')).collect();
+        assert_eq!(
+            series,
+            [
+                "vejas_service_answers_total{service=\"default:rate\",from=\"system\"} 2",
+                "vejas_service_answers_total{service=\"default:rate\",from=\"kept\"} 40",
+                "vejas_service_answers_total{service=\"acme:label\",from=\"system\"} 1",
+                "vejas_service_answers_total{service=\"acme:label\",from=\"kept\"} 0",
+                "vejas_service_kept_bytes 120",
+            ]
+        );
     }
 
     #[test]
