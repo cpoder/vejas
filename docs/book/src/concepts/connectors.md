@@ -102,7 +102,11 @@ through `vejas_write_flow`, `vejas_propose` or the panel. `vejas_write_flow` and
 says the `turns` of each unit that takes them, and the panel shows the next one.
 
 A tick or a page that the bus does not confirm is tried again, 0.5 s to 30 s
-apart, and the unit's `last_error` says so until it is through. One that the
+apart, and the unit's `last_error` says so until it is through. Each try
+carries the same id, and the bus drops it while it remembers the id, three
+minutes on the stream that the runtime makes, with the default ack wait. A bus
+that goes away just after it stored one, and comes back later than that, stores
+it once more under the same id. One that the
 bus refuses for good, over the stream's size limit or on a sealed stream, is a
 failure of the unit, and the schedule goes on. A poll shows what it leaves out as a failure of the unit and a line on
 the log: a page over what the bus takes (the next ones follow), a next page
