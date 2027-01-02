@@ -335,6 +335,7 @@
      the agent's evidence, and only then the decision (ADR-0024). */
   .prop { padding: 14px 18px; }
   .prop .acts { margin-top: 14px; }
+  .prop > .unsure { margin-top: 14px; }
   /* what was decided or handled since the page was drawn: greyed where it
      stands, said in a place kept for it, so that nothing moves */
   .dl, .prop { position: relative; }
@@ -957,6 +958,10 @@ function evidenceBlock(p) {
 // a confirmation bound to the change shown: the SHA-256 of its text as this
 // page read it, which the runtime checks against the change approving makes
 // (ADR-0024).
+// A yes whose request got no answer: what became of it is not known until a
+// list of proposals read after that. By id, the reads begun by then.
+const UNSURE = new Map();
+const NO_ANSWER = 'The answer to your yes did not come. Whether it was taken shows here as soon as the runtime answers.';
 function proposalCard(p, now) {
   if (p.kind === 'action') return actionCard(p, typeof now === 'number' ? now : Date.now());
   const pl = p.payload || {};
@@ -973,7 +978,8 @@ function proposalCard(p, now) {
       <div>${what}</div>
       <div class="muted">Proposal <code>${esc(p.id)}</code> by <code>${esc(p.author || '?')}</code>, ${ago(p.created_at)} ago${lines ? ` · ${plural(count('+'), 'line')} added, ${count('-')} removed` : ''}</div>
       ${p.reason ? `<p class="noev">${icon('alert')}${esc(p.reason)}</p>` : ''}${change}${evidenceBlock(p)}
-      <div class="acts"><button class="btn small primary" type="button" data-act="approve-ask" data-id="${esc(p.id)}" data-sha="${esc(sha)}" data-file="${esc(pl.file || '')}" data-kind="${esc(p.kind)}" data-added="${count('+')}" data-removed="${count('-')}"${intact ? '' : ' disabled'}>Approve…</button><button class="btn small quiet" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="reject">Reject</button></div></div>`;
+      <p class="act-warn unsure" role="status"${UNSURE.has(p.id) ? '' : ' hidden'}>${NO_ANSWER}</p>
+      <div class="acts"${UNSURE.has(p.id) ? ' hidden' : ''}><button class="btn small primary" type="button" data-act="approve-ask" data-id="${esc(p.id)}" data-sha="${esc(sha)}" data-file="${esc(pl.file || '')}" data-kind="${esc(p.kind)}" data-added="${count('+')}" data-removed="${count('-')}"${intact ? '' : ' disabled'}>Approve…</button><button class="btn small quiet" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="reject">Reject</button></div></div>`;
 }
 // The card of an action (ADR-0045): its lines as the runtime wrote them, those
 // of what approving does first, then those of what its preview went by.
@@ -1135,6 +1141,7 @@ function nextEntry(held, now) {
 // of it.
 function actionEnd(p, state, sha, intact) {
   const by = `Proposal <code>${esc(p.id)}</code> by <code>${esc(p.author || '?')}</code>, ${ago(p.created_at)} ago`;
+  if (state === 'pending' && UNSURE.has(p.id)) return `<p class="act-warn" role="status">${NO_ANSWER}</p><p class="muted">${by}</p>`;
   if (state === 'pending') {
     return `<div class="acts"><button class="btn small primary" type="button" data-act="approve-ask" data-id="${esc(p.id)}" data-sha="${esc(sha)}" data-file="${esc(p.tool || '')}" data-kind="action"${intact ? '' : ' disabled'}>Approve…</button><button class="btn small quiet" type="button" data-act="decide" data-id="${esc(p.id)}" data-do="reject">Reject</button><span class="muted act-by">${by}</span></div>`;
   }
@@ -1145,19 +1152,22 @@ function actionEnd(p, state, sha, intact) {
 const isOver = state => state !== 'pending' && state !== 'running';
 // What heads the card's lines: what approving does, what was approved, or what
 // was asked for and never approved.
-const actionLead = state => state === 'pending' ? 'If you approve, it'
+const actionLead = (state, unsure) => unsure ? 'If your yes was taken, it'
+  : state === 'pending' ? 'If you approve, it'
   : ['running', 'done', 'failed', 'unknown'].includes(state) ? 'What was approved' : 'What it asked for';
 function actionCard(p, now) {
   const lines = p.change && Array.isArray(p.change.lines) ? p.change.lines : null;
   const sha = lines ? sha256Hex(reviewText(p)) : '';
   const intact = !!lines && sha === p.change.sha256;
-  const state = actionState(p, now);
-  const left = state === 'pending' && p.expires_at ? timeLeft(p.expires_at, now) : null;
+  // with no answer to a yes, its time says nothing of it: it is not counted
+  const unsure = p.status === 'pending' && UNSURE.has(p.id);
+  const state = unsure ? 'pending' : actionState(p, now);
+  const left = !unsure && state === 'pending' && p.expires_at ? timeLeft(p.expires_at, now) : null;
   const {effects, facts} = cardParts(lines || []);
   const body = !lines ? `<p class="noev">${icon('alert')}This action holds no card to show. It cannot be approved: reject it.</p>`
     : !intact ? `<p class="noev">${icon('alert')}The card shown here does not match the one the runtime holds. Reload the page before deciding.</p>`
-    : `<div class="act-lead">${actionLead(state)}</div>${effects.map(e => effectHtml(e)).join('')}${wentHtml(p, facts, new Date(now).toISOString().slice(0, 10))}`;
-  return `<div class="it prop act${isOver(state) ? ' over' : ''}" data-key="p-${esc(p.id)}" data-id="${esc(p.id)}" data-state="${esc(state)}" data-sha="${esc(sha)}" data-intact="${intact ? 1 : ''}">
+    : `<div class="act-lead">${actionLead(state, unsure)}</div>${effects.map(e => effectHtml(e)).join('')}${wentHtml(p, facts, new Date(now).toISOString().slice(0, 10))}`;
+  return `<div class="it prop act${isOver(state) ? ' over' : ''}" data-key="p-${esc(p.id)}" data-id="${esc(p.id)}" data-state="${esc(state)}" data-sha="${esc(sha)}" data-intact="${intact ? 1 : ''}"${unsure ? ' data-unsure="1"' : ''}>
       <span class="gone-as">${state === 'pending' || state === 'running' ? '' : esc(state)}</span>
       <div class="act-top"><code class="act-tool">${changedHtml(p.tool || '?')}</code><span class="act-left num${left && left.soon ? ' soon' : ''}">${left ? left.text : ''}</span></div>
       <div class="act-body">${p.about ? `<p class="act-about" title="${esc(p.about)}"><span class="unseen">The tool's description, in its own words: </span>${rawHtml(p.about)}</p>` : ''}${p.status === 'pending' && p.reason ? `<p class="noev">${icon('alert')}${esc(p.reason)}</p>` : ''}${body}</div>
@@ -3002,6 +3012,7 @@ let REVIEW = null;
 // The actions whose approval is out, those seen as failed or unknown on the
 // page, and what `Show all of it` read, by id.
 const BUSY = new Set(), READ_ACTS = new Set(), ACT_FULL = new Map();
+let LIST_READS = 0;  // the reads of the queue begun
 // The runtime's clock, as the last answer of the queue gave it.
 const serverNow = () => Date.now() + (S.skew || 0);
 // Whether an action ended badly within the last day.
@@ -3244,13 +3255,23 @@ function paintActions(body) {
   if (!REVIEW) return;
   const now = serverNow();
   let waiting = 0;
+  for (const card of $$('.prop:not(.act)', body)) {
+    // a change's buttons, or what is said in their place
+    const unsure = UNSURE.has(card.dataset.key.slice(2)), acts = $('.acts', card), said = $('.unsure', card);
+    if (acts && said && acts.hidden !== unsure) {
+      acts.hidden = unsure;
+      said.hidden = !unsure;
+      DRAWN_AT = Date.now();
+    }
+  }
   for (const card of $$('.act', body)) {
     const p = REVIEW.acts.get(card.dataset.id);
     if (!p) continue;
     if (badAction(p)) READ_ACTS.add(p.id);
-    const state = actionState(p, now, BUSY.has(p.id));
+    const unsure = p.status === 'pending' && !BUSY.has(p.id) && UNSURE.has(p.id);
+    const state = unsure ? 'pending' : actionState(p, now, BUSY.has(p.id));
     if (state === 'pending') waiting++;
-    const left = state === 'pending' && p.expires_at ? timeLeft(p.expires_at, now) : null;
+    const left = !unsure && state === 'pending' && p.expires_at ? timeLeft(p.expires_at, now) : null;
     const time = $('.act-left', card), text = left ? left.text : '';
     if (time.textContent !== text) time.textContent = text;
     time.classList.toggle('soon', !!(left && left.soon));
@@ -3263,18 +3284,19 @@ function paintActions(body) {
       }
     }
     // the same state, said the same, is left alone
-    const key = `${state} ${p.status} ${p.decided_by || ''} ${JSON.stringify(p.outcome || (state === 'pending' ? '' : p.reason) || '')}`;
+    const key = `${unsure ? 'unsure ' : ''}${state} ${p.status} ${p.decided_by || ''} ${JSON.stringify(p.outcome || (state === 'pending' ? '' : p.reason) || '')}`;
     if (card.dataset.said === key) continue;
-    const was = card.dataset.state;
+    const was = card.dataset.state, lost = !!card.dataset.unsure;
     card.dataset.said = key;
-    if (was === state && state === 'pending') continue;
+    card.dataset.unsure = unsure ? '1' : '';
+    if (was === state && state === 'pending' && lost === unsure) continue;
     card.dataset.state = state;
     card.classList.toggle('over', isOver(state));
     const lead = $('.act-lead', card);
-    if (lead) lead.textContent = actionLead(state);
+    if (lead) lead.textContent = actionLead(state, unsure);
     $('.gone-as', card).textContent = isOver(state) ? state : '';
     $('.act-end', card).innerHTML = actionEnd(p, state, card.dataset.sha, !!card.dataset.intact);
-    if (was !== state) {
+    if (was !== state || lost !== unsure) {
       // the card's height changed: a click just after does not act
       DRAWN_AT = Date.now();
       const said = $('#act-said');
@@ -3424,15 +3446,25 @@ async function decideProposal(id, action, sha) {
   const held = REVIEW && REVIEW.acts.get(id);
   if (held && action === 'approve') { BUSY.add(id); paintActions($('#review-body')); }
   try {
-    const res = await fetch('/proposals/' + enc(id) + '/' + action, {method: 'POST',
-      headers: {'X-Approval-Token': approvalToken, 'Content-Type': 'application/json'},
-      body: JSON.stringify(action === 'approve' ? {diff_sha256: sha} : {})});
+    // a yes that gets no answer, from the network and not as a status, may
+    // have been taken or not
+    const unanswered = () => { UNSURE.set(id, LIST_READS); paintActions($('#review-body')); };
+    let res;
+    try {
+      res = await fetch('/proposals/' + enc(id) + '/' + action, {method: 'POST',
+        headers: {'X-Approval-Token': approvalToken, 'Content-Type': 'application/json'},
+        body: JSON.stringify(action === 'approve' ? {diff_sha256: sha} : {})});
+    } catch (e) {
+      if (action !== 'approve') throw e;
+      return unanswered();
+    }
     if (res.status === 401) forgetApproval(true);
     if (!res.ok) throw new Error(said(await res.text()));
     if (action !== 'approve') toast('Rejected.');
     if (held) {
-      const answer = await res.json().catch(() => ({}));
-      const p = actionAnswer(REVIEW.acts.get(id), answer, action);
+      const answer = await res.json().catch(() => null);
+      if (!answer && action === 'approve') return unanswered();
+      const p = actionAnswer(REVIEW.acts.get(id), answer || {}, action);
       REVIEW.acts.set(id, p);
       REVIEW.proposals.set(id, p.status);
       BUSY.delete(id);
@@ -3440,13 +3472,14 @@ async function decideProposal(id, action, sha) {
       if (action === 'approve') { await loadCore(); toast(await approvedSays({...answer, proposal: p}), p.status !== 'done'); }
       return;
     }
+    const answer = action === 'approve' ? await res.json().catch(() => null) : {};
+    if (!answer) return unanswered();
     // greyed where it stands: the list does not move
     const status = action === 'approve' ? 'approved' : 'rejected';
     if (REVIEW) REVIEW.proposals.set(id, status);
     const body = $('#review-body');
     if (body) markGone($$('.prop', body).find(c => c.dataset.key === 'p-' + id), status);
     if (action === 'approve') {
-      const answer = await res.json().catch(() => ({}));
       await loadCore();
       toast(await approvedSays(answer));
     }
@@ -3628,6 +3661,7 @@ const queueHeaders = () => ({...(approvalToken ? {'X-Approval-Token': approvalTo
   ...(writeToken ? {Authorization: `Bearer ${writeToken}`} : {})});
 async function pollReview() {
   let opened = false;
+  const asked = ++LIST_READS;
   try {
     const [d, q] = await Promise.all([read('/dlq'), PUBLIC ? null : read('/proposals', {headers: queueHeaders()})]);
     const locked = !!q && q.status === 401 && !readsRefused(q);
@@ -3644,7 +3678,11 @@ async function pollReview() {
       opened = QUEUE_LOCKED && !locked || !!S.dlqHeld && !held;
       S.dlqHeld = held;
       if (letters) Object.assign(S, {dlq: letters.dead_letters || [], letters: letters.letters || 0});
-      if (!locked) S.proposals = (p && p.proposals) || [];
+      if (!locked) {
+        S.proposals = (p && p.proposals) || [];
+        // read after a yes that got no answer: the list says what became of it
+        for (const [id, before] of UNSURE) if (asked > before) UNSURE.delete(id);
+      }
       QUEUE_LOCKED = locked;
       REVIEW_READ = true;
     }

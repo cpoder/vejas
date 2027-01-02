@@ -232,6 +232,9 @@ is `0`, minor versions may carry breaking changes — they are called out here.
 - **On a narrow screen the panel shows the page first.** The bar at the top holds
   the name, the line of health, `Map`, `To review` and a button `Units` that
   opens the lists of flows, rules and connectors and the other pages.
+- **A yes whose answer did not come is not offered again at once.** When the
+  request of an approval gets no answer, the card of the panel says so and shows
+  neither `Approve…` nor `Reject` until the queue has been read again.
 - **The proposal queue is listed in a few round trips to the bus**, however
   many records it has. A record that the bus does not give fails the listing,
   with the reason.
