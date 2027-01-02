@@ -174,17 +174,30 @@ fn serve(world: &Mutex<World>, socket: &mut TcpStream, at: usize) {
     let _ = socket.write_all(&out);
     // in a transaction that waits for its commit
     let mut held = false;
+    let mut described = false;
     while let Some((kinds, texts)) = round_trip(socket) {
         let mut out = Vec::new();
+        // a description is kept as its statement, and its rollback is not
+        let describes = kinds == "PBEPBEPDS";
         let (pause, fault) = {
             let mut world = world.lock().unwrap();
-            world.said.push((at, texts.clone()));
-            let stop = texts.iter().find_map(|text| text.strip_prefix("set local statement_timeout = "));
-            world.stops.extend(stop.and_then(|stop| stop.parse::<u64>().ok()));
-            if kinds == "PDS" {
+            if describes {
+                world.said.push((at, texts[2..].to_vec()));
+            } else if !std::mem::take(&mut described) {
+                world.said.push((at, texts.clone()));
+                let stop = texts.iter().find_map(|text| text.strip_prefix("set local statement_timeout = "));
+                world.stops.extend(stop.and_then(|stop| stop.parse::<u64>().ok()));
+            }
+            described = describes;
+            if describes {
+                for own in &texts[..2] {
+                    message(&mut out, b'1', &[]);
+                    message(&mut out, b'2', &[]);
+                    message(&mut out, b'C', tag_of(own).unwrap());
+                }
                 message(&mut out, b'1', &[]);
-                world.describes(&mut out, &texts[0]);
-                message(&mut out, b'Z', b"I");
+                world.describes(&mut out, &texts[2]);
+                message(&mut out, b'Z', b"T");
                 (world.describe_ms, None)
             } else {
                 let ends = texts.iter().any(|t| t == "commit" || t == "rollback");

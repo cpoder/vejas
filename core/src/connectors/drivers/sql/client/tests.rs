@@ -20,7 +20,7 @@ use super::*;
 use crate::connectors::trust::testing::{certificates, ROOT, SERVER};
 
 // what a Postgres 17 answered
-const DESCRIBED: &[u8] = b"1\x00\x00\x00\x04t\x00\x00\x00\x0a\x00\x01\x00\x00\x00\x17T\x00\x00\x00/\x00\x02id\x00\x00\x00^\xd6\x00\x01\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00v\x00\x00\x00^\xd6\x00\x02\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x00Z\x00\x00\x00\x05I";
+const DESCRIBED: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x04t\x00\x00\x00\x0a\x00\x01\x00\x00\x00\x17T\x00\x00\x00/\x00\x02id\x00\x00\x00^\xd6\x00\x01\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00v\x00\x00\x00^\xd6\x00\x02\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x00Z\x00\x00\x00\x05T";
 const WRITTEN: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x04t\x00\x00\x00\x06\x00\x00n\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0fINSERT 0 1\x00Z\x00\x00\x00\x05T";
 const RETURNED: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0aBEGIN\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x08SET\x001\x00\x00\x00\x04t\x00\x00\x00\x06\x00\x00T\x00\x00\x00/\x00\x02id\x00\x00\x00^\xd6\x00\x01\x00\x00\x00\x17\x00\x04\xff\xff\xff\xff\x00\x00v\x00\x00\x00^\xd6\x00\x02\x00\x00\x00\x19\xff\xff\xff\xff\xff\xff\x00\x002\x00\x00\x00\x04D\x00\x00\x00\x0f\x00\x02\x00\x00\x00\x012\xff\xff\xff\xffC\x00\x00\x00\x0fINSERT 0 1\x00Z\x00\x00\x00\x05T";
 const COMMITTED: &[u8] = b"1\x00\x00\x00\x042\x00\x00\x00\x04C\x00\x00\x00\x0bCOMMIT\x00Z\x00\x00\x00\x05I";
@@ -803,8 +803,10 @@ fn a_statement_is_described() {
         peer.trusts();
         let batch = peer.batch();
         peer.say(DESCRIBED);
+        let undone = peer.batch();
+        peer.say(ROLLED_BACK);
         peer.until_gone();
-        batch
+        (batch, undone)
     });
     let mut connection = Connection::open(&place(port), soon()).unwrap();
     let described = connection.describe("select id, v from rec_sqlcl.t where id = $1", soon()).unwrap();
@@ -812,24 +814,37 @@ fn a_statement_is_described() {
     assert_eq!(described.columns, [Column { name: "id".into(), oid: 23, of: (24278, 1) }, Column { name: "v".into(), oid: 25, of: (24278, 2) }]);
     assert!(connection.at_rest());
     drop(connection);
-    assert_eq!(heard.recv().unwrap().0, "PDS");
+    let ((kinds, texts), (_, undone)) = heard.recv().unwrap();
+    assert_eq!((kinds.as_str(), texts[0].as_str(), undone), ("PBEPBEPDS", "begin read only", vec!["rollback".to_string()]));
+    // the server ends its wait before the time is over
+    let limit: u64 = texts[1].strip_prefix("set local statement_timeout = ").unwrap().parse().unwrap();
+    assert!((1..60_000).contains(&limit), "{limit}");
 }
 
 #[test]
 fn a_refused_description_leaves_the_connection_in_use() {
-    let (port, _) = serve(|mut peer| {
-        peer.trusts();
-        peer.batch();
-        peer.say(&[error_of("ERROR", "42703", "column \"nope\" does not exist"), READY.to_vec()].concat());
-        peer.batch();
-        peer.say(DESCRIBED);
-        peer.until_gone();
-    });
-    let mut connection = Connection::open(&place(port), soon()).unwrap();
-    let error = connection.describe("select nope", soon()).unwrap_err();
-    assert_eq!(error.why, "Postgres 42703: column \"nope\" does not exist");
-    assert_eq!((error.kind, error.left), (Kind::Down, false));
-    assert!(connection.describe("select 1", soon()).is_ok());
+    // what the server says of the statement, and its word at its limit
+    for (code, kind) in [("42703", Kind::Down), ("57014", Kind::Down), ("55P03", Kind::Down)] {
+        let (port, _) = serve(move |mut peer| {
+            peer.trusts();
+            peer.batch();
+            // the two statements that open the transaction are done
+            let opened = messages(DESCRIBED)[..6].concat();
+            peer.say(&[opened, error_of("ERROR", code, "no"), msg(b'Z', b"E")].concat());
+            peer.batch();
+            peer.say(ROLLED_BACK);
+            peer.batch();
+            peer.say(DESCRIBED);
+            peer.batch();
+            peer.say(ROLLED_BACK);
+            peer.until_gone();
+        });
+        let mut connection = Connection::open(&place(port), soon()).unwrap();
+        let error = connection.describe("select nope", soon()).unwrap_err();
+        assert_eq!(error.why, format!("Postgres {code}: no"));
+        assert_eq!((error.kind, error.left), (kind, false));
+        assert!(connection.describe("select 1", soon()).is_ok());
+    }
 }
 
 /// An error in place of each message of the answers to a write: where it
@@ -1362,6 +1377,7 @@ fn drawn_cuts_and_changes_of_recorded_answers() {
     let login = [asks(10, b"SCRAM-SHA-256\0\0"), asks(11, b"r=x,s=eA==,i=4096"), welcome()].concat();
     let trust = welcome();
     let refused = [TWICE, ROLLED_BACK].concat();
+    let described = [DESCRIBED, ROLLED_BACK].concat();
     let (written, returned) = ([WRITTEN, COMMITTED].concat(), [RETURNED, COMMITTED].concat());
     let (mut through, mut failed) = (0, 0);
     for turn in 0..20_000 {
@@ -1371,7 +1387,7 @@ fn drawn_cuts_and_changes_of_recorded_answers() {
             1 => &returned,
             2 => READ,
             3 => &refused,
-            4 => DESCRIBED,
+            4 => &described,
             5 => &login,
             _ => &trust,
         };

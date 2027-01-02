@@ -149,6 +149,7 @@ fn serve(base: &Mutex<Base>, socket: &mut TcpStream) {
         }
         match kind {
             b'P' => {
+                run = false;
                 statement = text(body[1..].split(|&b| b == 0).next().unwrap());
                 let reads = if statement.contains("nowhere") { "42P01" } else { base.lock().unwrap().reads };
                 if !reads.is_empty() && statement.contains("into ") {
@@ -175,8 +176,13 @@ fn serve(base: &Mutex<Base>, socket: &mut TcpStream) {
                     match statement.as_str() {
                         "begin" => state = b'T',
                         // it is in one pipeline with its commit
-                        "begin read only" => read_only = true,
-                        "commit" if std::mem::take(&mut read_only) => {}
+                        "begin read only" => (read_only, state) = (true, b'T'),
+                        "commit" if std::mem::take(&mut read_only) => state = b'I',
+                        // a description, which is no transaction of a message
+                        "rollback" if std::mem::take(&mut read_only) => {
+                            base.lock().unwrap().begun -= 1;
+                            state = b'I';
+                        }
                         "rollback" => {
                             (names, at_commit) = Default::default();
                             end(&mut ids, "undone");

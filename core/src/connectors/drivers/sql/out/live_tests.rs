@@ -510,7 +510,7 @@ fn with_once_the_table_is_asked_before_a_message_is_accused() {
         let ctx = unit(&db, &format!("accused_{id}"), json!("insert into $s.t values ({id}, 'a')"), at.clone());
         // each try is that of another run
         let tries = |id: usize| write(&Sink::of(&ctx).unwrap(), &[&json!({"id": id}).to_string()]);
-        proxy.ways.lock().unwrap().extend([commit, Way::Closed, Way::Before("statement_timeout")]);
+        proxy.ways.lock().unwrap().extend([commit, Way::Closed, Way::Before("idle_in_transaction")]);
         let answer = tries(id);
         assert!(matches!(&answer, Err(Failed::Down { why, .. }) if why.contains("; whether the message is written is not known: ")), "{answer:?}");
         let answer = tries(id);

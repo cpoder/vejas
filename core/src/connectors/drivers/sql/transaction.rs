@@ -31,7 +31,7 @@ pub(super) const TIMEOUT_MS: u64 = 10_000;
 
 /// How long before the end of a transaction's time its server stops a statement
 /// by itself, at most: what its word takes to come back in time.
-const GRACE: Duration = Duration::from_secs(1);
+pub(super) const GRACE: Duration = Duration::from_secs(1);
 
 /// The time of one transaction, with what it waits for before it begins.
 #[derive(Clone, Copy)]
