@@ -35,6 +35,9 @@ pub(crate) mod trust;
 mod place;
 pub(crate) mod places;
 mod process;
+mod records;
+#[cfg(test)]
+mod records_tests;
 mod schedule;
 mod sftp;
 mod slot;

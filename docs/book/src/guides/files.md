@@ -77,7 +77,93 @@ the time it was last written in `modified`, and its content in `body`.
 - `INTERVAL_SECS` is the time between two turns, 60 seconds unless set.
 - The oldest file goes first, by the time it was last written.
 - A file goes whole in one message, so the message has to fit on the bus: about
-  1 MiB of message on a bus that has its default limit.
+  1 MiB of message on a bus that has its default limit. A larger text can be
+  [published in parts](#larger-than-a-message).
+
+## Larger than a message
+
+With `SPLIT`, the records of a file come as several messages, in order, and a
+flow reads each part as it reads a small file. A record is a line, or more than
+one where a field between quotes holds a line break.
+
+```
+# connector: stock_in
+driver "file-poll"
+URL = "file:///data/stock"
+SUBJECT = "vx.stock.file"
+BODY = "text"
+SPLIT = 1000
+HEADER = true
+AFTER = "done"
+```
+
+```
+# flow: stock
+source "vx.stock.file"
+
+ITEM = {id: "string", amount: "number"}
+
+for item in read_csv(event.body, ITEM):
+  emit "vx.stock.item", item
+end
+
+if event.last:
+  emit "vx.stock.done", {name: event.name, parts: event.part}
+end
+```
+
+Each message has three more fields: `part`, from 1 on, `last`, true in the last
+one, and `first_record`, the number of its first record in the file, the header
+not counted. `name`, `size` and `modified` are those of the file. A unit with
+`SPLIT` says them for a small file too, which is one part.
+
+| Setting | What it says |
+|---|---|
+| `SPLIT` | the most records in one message, 1 to 1,000,000. A part is closed sooner where one more record would not fit a message of the bus |
+| `HEADER` | needed with `SPLIT`. `true`: the first record names the columns, and it stands at the head of each part |
+| `QUOTES` | `true` unless set. `false`: no field is between quotes, and each line is a record, as for a log or one JSON document a line |
+| `SEPARATOR` | `","` unless set. What stands between two fields, as the option of `read_csv`. It is asked to know where a field begins, so where a quote opens one, and is refused beside `QUOTES = false` |
+
+`SPLIT` goes with `BODY = "text"`, with any encoding but the three of UTF-16.
+An empty line is no record, as for `read_csv`.
+
+- The file is read twice. The first reading cuts it whole and publishes nothing:
+  a quote that is never closed, a byte that the encoding does not have or a
+  record that no message can hold sends the file to `failed`, and no part of it
+  is on the bus.
+- Then the parts are published one after the other. A large file is held in
+  memory by pieces of 4 MiB, not as a whole.
+- The log has one line when a file is cut in more than one part, and one when
+  its last part is stored:
+
+```text
+"stock.csv" is cut in 3 parts: 3000010 bytes
+"stock.csv": its last part, 3, is stored
+```
+
+After a stop of the runtime or of the bus, the file is read again and goes on
+after the last part that the bus has. A part that was published twice has the
+same id both times. If the file is removed or written again before its last part
+is published, the rest is not published, the parts that are on the bus stay
+there, and the connector says it:
+
+```text
+"stock.csv" was published up to part 2, and the file is another one now: the rest of it is not published
+```
+
+The new file is then taken as any other. If `SPLIT` is taken out of the
+declaration in the middle of a file, the file is taken again as a whole. If
+`SPLIT` changes, the parts that follow have the new bounds. If `HEADER`,
+`QUOTES`, `SEPARATOR` or `CHARSET` changes, the parts are published again from
+the first.
+
+`last` says that the file has no more parts, not that the flow is done with the
+others: a part that fails is delivered again after those behind it. A part that
+the bus refuses for good sends the file to `failed`, and the line says how many
+parts are on the bus.
+
+`file-out` writes one file for each message, so a large file is not copied from
+one folder to another in this way.
 
 ## When a file is whole
 

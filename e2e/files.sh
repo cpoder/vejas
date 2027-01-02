@@ -15,6 +15,8 @@
 #     files through a kill -9 of the runtime are forty messages;
 #   - file-out writes the file, refuses a name, keeps or replaces a file that
 #     is there, and holds its message while the folder is away;
+#   - a file of 3 MB goes in three parts, as the guide declares it, and the log
+#     has two lines of it;
 #   - a copy from a folder to another needs no flow;
 #   - the connector test answers as the page says.
 set -euo pipefail
@@ -30,7 +32,7 @@ ports_free "$NP_PORT" "$HP" || exit 1
 
 S=$(mktemp -d); R=$S/root; D=$S/data
 mkdir -p "$R/flows" "$R/connectors" "$S/bus" "$S/page" \
-  "$D"/{in,scans,out,rep,latin,copy-from,copy-to}
+  "$D"/{in,scans,out,rep,latin,stock,copy-from,copy-to}
 RT=""; NP=""; SUBS=""; fail=0
 ok(){ echo "✓ $1"; }
 ko(){ echo "✗ $1"; fail=1; }
@@ -95,6 +97,9 @@ for lang, block in re.findall(r'^```(\w*)\n(.*?)^```$', page, re.M | re.S):
 EOF
 declare_connector(){ sed "s#file:///data/#file://$D/#" "$S/page/connector.$1" > "$R/connectors/$1.vjs"; }
 declare_connector orders_in; declare_connector scans_in; declare_connector slips_out
+declare_connector stock_in
+printf 'INTERVAL_SECS = 1\nSETTLE_SECS = 0\n' >> "$R/connectors/stock_in.vjs"
+cp "$S/page/flow.stock" "$R/flows/stock.vjs"
 printf 'INTERVAL_SECS = 1\nSETTLE_SECS = 1\n' >> "$R/connectors/orders_in.vjs"
 printf 'INTERVAL_SECS = 1\n' >> "$R/connectors/scans_in.vjs"
 cp "$S/page/flow.orders" "$R/flows/orders.vjs"
@@ -130,6 +135,8 @@ bus
 nats -s $NURL sub vx.orders --raw > "$S/orders" 2>/dev/null & SUBS=$!
 start
 consumes '[connector:orders_in] taking'
+consumes '[connector:stock_in] taking'
+consumes 'flow:stock (vjs, native) consuming'
 consumes '[connector:slips_out] consuming'
 consumes '[connector:kept_out] consuming'
 consumes '[connector:copy_out] consuming'
@@ -268,6 +275,24 @@ else
   chmod u+w "$D/in"
   wait_for 20 there "$D/in/done/r.csv" && ok "moved once the folder lets it" || ko "r.csv"
 fi
+
+echo "── a file larger than a message"
+# 3,000 records of 1,000 bytes: three parts of 1,000
+python3 -c 'print("id,amount"); [print(f"{n:0>997},1") for n in range(1, 3001)]' > "$S/stock"
+put "$S/stock" "$D/stock" stock.csv
+wait_for 60 there "$D/stock/done/stock.csv" || ko "the large file was not taken"
+said '"stock.csv" is cut in 3 parts: 3000010 bytes'
+said '"stock.csv": its last part, 3, is stored'
+[ "$(grep -c '"stock.csv"' "$S/rt.log")" = 2 ] && ok "two lines of it" || ko "lines: $(grep -c '"stock.csv"' "$S/rt.log")"
+wait_for 60 counts vx.stock.item 3000 && wait_for 20 counts vx.stock.done 1 && counts vx.stock.file 3 \
+  && ok "three parts, 3,000 items, one end" \
+  || ko "parts $(count vx.stock.file), items $(count vx.stock.item), ends $(count vx.stock.done)"
+last vx.stock.file | python3 -c 'import json,sys
+e = json.load(sys.stdin)
+assert (e["part"], e["last"], e["first_record"], e["size"]) == (3, True, 2001, 3000010), e.keys()
+assert e["body"].startswith("id,amount\n" + "0" * 993 + "2001,1\n") and e["body"].count("\n") == 1001' \
+  && ok "the third is the last one, with the header" || ko "the third part"
+[ "$(last vx.stock.done)" = '{"name":"stock.csv","parts":3}' ] && ok "the end says three parts" || ko "$(last vx.stock.done)"
 
 echo "── a copy from a folder to another, with no flow"
 head -c 4096 /dev/urandom > "$S/bytes"; put "$S/bytes" "$D/copy-from" blob.bin

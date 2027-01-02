@@ -152,6 +152,47 @@ fn a_size_is_not_believed() {
     }
 }
 
+/// A range is asked where it is, and no further: a server gives a part of each
+/// answer as it likes, and only a range to the file's end asks for more.
+#[test]
+fn a_range_is_asked_where_it_is() {
+    const HAS: &str = "abcdefgh";
+    // the range, what is read, and where the server was asked to read
+    for (from, length, most, read, places) in [
+        (2, 3, 100, Some("cde"), &[(2, 3)][..]),
+        (2, 3, 2, Some("cde"), &[(2, 3), (4, 1)][..]),
+        (0, 0, 100, Some(""), &[][..]),
+        (6, 100, 100, Some("gh"), &[(6, 2), (8, 1)][..]),
+        (100, 1, 100, Some(""), &[(8, 1)][..]),
+    ] {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen_by_server = asked.clone();
+        let (folder, _) = folder("/in", 5000, move |_| {
+            let asked = seen_by_server.clone();
+            greeted(ALL, move |kind, id, mut fields| {
+                Ok(match kind {
+                    5 => {
+                        fields.text();
+                        let (at, wanted) = (fields.u64() as usize, fields.u32() as usize);
+                        asked.lock().unwrap().push((at, wanted));
+                        match &HAS.as_bytes()[at.min(HAS.len())..HAS.len().min(at + wanted.min(most))] {
+                            [] => Said::status(id, 1, ""),
+                            part => Said::data(id, part),
+                        }
+                    }
+                    7 | 8 => Said::new(105, id).file(FILE, HAS.len() as u64, 7),
+                    _ => answer(kind, id, &mut fields),
+                }
+                .packet())
+            })
+        });
+        let seen = Seen { size: HAS.len() as u64, ..SEEN };
+        let got = folder.read_range(OsStr::new("a"), &seen, from, length).unwrap();
+        assert_eq!(got.as_deref(), read.map(str::as_bytes), "{length} from {from}");
+        assert_eq!(*asked.lock().unwrap(), places, "{length} from {from}");
+    }
+}
+
 /// It is told by its look before, by what was opened, or by its look after.
 #[test]
 fn a_file_that_became_another_one_is_not_read() {

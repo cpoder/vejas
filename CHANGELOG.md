@@ -25,7 +25,8 @@ is `0`, minor versions may carry breaking changes — they are called out here.
   or removes it; `driver "file-out"` writes a file from a message, which a
   reader of the folder never sees half written. A file that has waited ten
   minutes to be taken is said, with the reason. See the guide "Files in a
-  folder".
+  folder". A text larger than a message of the bus is published in parts
+  with `SPLIT`, in order, each a run of its records with the header before them.
 - **Files on an SFTP server**: `URL = "sftp://files.example.com/in"` in
   `file-poll` and `file-out`, with a password or a key, and always with the key
   of the server, which the connector test shows. It goes through the system's
