@@ -292,8 +292,9 @@ fn from_nine_tenths_of_its_limit_the_stream_is_for_what_flows_send() {
     assert!(soon());
     assert_eq!(posted(&kit.js, "/ingest/in.a", "{}").0, 503);
     limited(&kit, -1);
-    assert_eq!(look(), None);
+    assert!(soon(), "sources go on again: the next look comes soon");
     assert_eq!(posted(&kit.js, "/ingest/in.a", "{}").0, 202);
+    assert_eq!(look(), None);
 }
 
 /// `OUT`, with room for `most` messages, or with no limit on their number.
