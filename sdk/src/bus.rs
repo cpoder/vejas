@@ -2941,7 +2941,8 @@ pub struct StreamConfig {
 impl StreamConfig {
     /// The stream that holds a runtime's subjects, `<root>.>`, keeping its
     /// messages as long as `VEJAS_STREAM_MAX_AGE_SECS` says: for ever when it
-    /// is unset or 0, as every release before it did.
+    /// is unset or 0, as every release before it did. It holds as many bytes
+    /// as `VEJAS_STREAM_MAX_BYTES` says ([`StreamConfig::holding`]).
     pub fn bus(name: &str, subj_root: &str) -> Self {
         StreamConfig {
             name: name.to_string(),
@@ -2950,6 +2951,17 @@ impl StreamConfig {
             duplicate_window: duplicate_window(crate::pull::ack_wait()),
             ..Default::default()
         }
+        .holding(bus_max_bytes().unwrap_or(0))
+    }
+
+    /// This stream with at most `max_bytes` bytes, 0 for no limit. Full, it
+    /// refuses what comes and lets go of nothing it holds.
+    pub fn holding(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+        if max_bytes > 0 {
+            self.discard = Discard::New;
+        }
+        self
     }
 }
 
@@ -2966,6 +2978,12 @@ fn duplicate_window(ack_wait: Duration) -> Duration {
 /// `VEJAS_STREAM_MAX_AGE_SECS`, in seconds, 0 for no limit. None when unset.
 pub fn bus_max_age() -> Option<Duration> {
     crate::environment::set("VEJAS_STREAM_MAX_AGE_SECS").map(Duration::from_secs)
+}
+
+/// How many bytes the runtime's stream holds at most, when the operator said
+/// so: `VEJAS_STREAM_MAX_BYTES`, 0 for no limit. None when unset.
+pub fn bus_max_bytes() -> Option<u64> {
+    crate::environment::set("VEJAS_STREAM_MAX_BYTES")
 }
 
 /// A key-value bucket. The stream behind it is the one the sync client made,
@@ -3042,7 +3060,7 @@ pub enum Start {
     Seq(u64),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct StreamState {
     pub first_seq: u64,
     pub last_seq: u64,
@@ -3565,12 +3583,22 @@ impl JetStream {
         })
     }
 
-    /// Create a stream, or give the one that exists the age of `config` and
-    /// change nothing else: its other limits stay as an operator set them.
-    /// A shorter age drops at once what is older, read or not.
-    pub fn put_stream_age(&self, config: &StreamConfig) -> Result<(), String> {
+    /// Create a stream, or give the one that exists the limits of `config`
+    /// that are asked for, `age` and `bytes`, and change nothing else: its
+    /// other limits stay as an operator set them. A shorter age drops at once
+    /// what is older, read or not. A limit in bytes comes with
+    /// `discard: new`, and lets go of nothing, whatever the stream holds.
+    pub fn put_stream_limits(&self, config: &StreamConfig, age: bool, bytes: bool) -> Result<(), String> {
         self.put_stream_with(config, |current| {
-            current["max_age"] = json!(config.max_age.as_nanos() as u64);
+            if age {
+                current["max_age"] = json!(config.max_age.as_nanos() as u64);
+            }
+            if bytes {
+                current["max_bytes"] = json!(unlimited(config.max_bytes));
+                if config.max_bytes > 0 {
+                    current["discard"] = json!("new");
+                }
+            }
         })
     }
 
@@ -3581,9 +3609,15 @@ impl JetStream {
     fn put_stream_with(&self, config: &StreamConfig, change: impl FnOnce(&mut Value)) -> Result<(), String> {
         /// JSStreamNameExistErr: the name is taken, with another config.
         const NAME_IN_USE: u64 = 10058;
+        // JSStorageResourcesExceededErr: no room to reserve the limit in bytes,
+        // which is said of a new stream beside the one that exists
+        const NO_ROOM: u64 = 10047;
         match self.create_stream(config) {
-            Err((Some(NAME_IN_USE), _)) => {
-                let info = self.api(format!("STREAM.INFO.{}", config.name), Bytes::new())?;
+            Err((Some(code @ (NAME_IN_USE | NO_ROOM)), why)) => {
+                let info = match self.api(format!("STREAM.INFO.{}", config.name), Bytes::new()) {
+                    Err(_) if code == NO_ROOM => return Err(why),
+                    info => info?,
+                };
                 let mut current = info
                     .get("config")
                     .cloned()
@@ -6058,6 +6092,65 @@ pub(crate) mod live {
         assert!(js.publish("vx.a", b"a").is_err());
         assert!(began.elapsed() > Duration::from_secs(3), "with no question it waits as before: {:?}", began.elapsed());
         server.freeze(false);
+    }
+
+    /// `count` messages of `size` bytes, and how many the stream took.
+    fn published(js: &JetStream, count: u64, size: usize) -> u64 {
+        (0..count).filter(|_| js.publish("vx.a", vec![b'x'; size]).is_ok()).count() as u64
+    }
+
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_limit_in_bytes_refuses_what_comes_and_lets_go_of_nothing() {
+        let server = Server::start();
+        let js = connect(&server.url()).unwrap().jetstream();
+        let limits = |js: &JetStream| {
+            let fill = js.stream_fill("T").unwrap().unwrap();
+            (fill.max_bytes, fill.refuses_new, fill.state.messages, fill.state.first_seq)
+        };
+        // a new stream
+        js.add_stream(&StreamConfig::bus("T", "vx").holding(100_000)).unwrap();
+        assert_eq!(limits(&js), (Some(100_000), true, 0, 0));
+        let took = published(&js, 20, 10_000);
+        assert_eq!((took, limits(&js)), (9, (Some(100_000), true, 9, 1)));
+
+        // unset, it is not touched
+        let unset = StreamConfig::bus("T", "vx");
+        js.put_stream_limits(&unset, true, false).unwrap();
+        assert_eq!(limits(&js), (Some(100_000), true, 9, 1));
+        // 0 takes it away
+        js.put_stream_limits(&unset, false, true).unwrap();
+        assert_eq!(published(&js, 21, 10_000), 21);
+        assert_eq!(limits(&js), (None, true, 30, 1));
+
+        // a stream that holds more already keeps all that it holds
+        js.put_stream_limits(&unset.clone().holding(100_000), false, true).unwrap();
+        assert_eq!(limits(&js), (Some(100_000), true, 30, 1));
+        assert_eq!(published(&js, 3, 10_000), 0);
+        assert_eq!(limits(&js), (Some(100_000), true, 30, 1));
+        // raised, it takes again
+        js.put_stream_limits(&unset.holding(1_000_000), false, true).unwrap();
+        assert_eq!(published(&js, 3, 10_000), 3);
+        assert_eq!(limits(&js), (Some(1_000_000), true, 33, 1));
+    }
+
+    /// A limit in bytes is room that the server keeps for the stream: a higher
+    /// one is taken where it fits beside what the other streams keep, not
+    /// beside the limit that it replaces.
+    #[test]
+    #[ignore = "starts a nats-server"]
+    fn a_limit_is_raised_within_what_the_server_keeps() {
+        let file = std::env::temp_dir().join(format!("vejas-store-{}.conf", std::process::id()));
+        std::fs::write(&file, "jetstream { max_file_store: 10000000 }\n").unwrap();
+        let server = Server::start_with(&["-c", file.to_str().unwrap()]);
+        let js = connect(&server.url()).unwrap().jetstream();
+        let config = |bytes| StreamConfig::bus("T", "vx").holding(bytes);
+        js.add_stream(&config(4_000_000)).unwrap();
+        js.put_stream_limits(&config(8_000_000), false, true).unwrap();
+        assert_eq!(js.stream_fill("T").unwrap().unwrap().max_bytes, Some(8_000_000));
+        assert!(js.put_stream_limits(&config(11_000_000), false, true).is_err());
+        assert_eq!(js.stream_fill("T").unwrap().unwrap().max_bytes, Some(8_000_000));
+        let _ = std::fs::remove_file(file);
     }
 
     const NO_JETSTREAM: &str = "no JetStream";

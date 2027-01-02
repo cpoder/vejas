@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -179,7 +179,12 @@ pub(super) trait Folder: Send + Sync {
     /// What a regular file of it holds, when it is the one that was `seen`.
     /// None when it is another one by now, or when it was written before the
     /// whole of it was read. A link is not followed.
-    fn read(&self, name: &OsStr, seen: &Seen) -> io::Result<Option<Vec<u8>>>;
+    fn read(&self, name: &OsStr, seen: &Seen) -> io::Result<Option<Vec<u8>>> {
+        self.read_range(name, seen, 0, u64::MAX)
+    }
+    /// The same of `length` bytes of it from byte `from`, or of those that it
+    /// has there. Each call opens the file, and looks before and after.
+    fn read_range(&self, name: &OsStr, seen: &Seen, from: u64, length: u64) -> io::Result<Option<Vec<u8>>>;
     /// Whether a file of it is another user's, who alone may move it. False
     /// where the folder does not say.
     fn owner_moves(&self, _name: &OsStr) -> io::Result<bool> {
@@ -265,14 +270,19 @@ impl Local {
         Ok((opened.entry == Entry::File && opened.untouched(seen)).then_some(file))
     }
 
-    /// What the `file` of this name holds, unless it is written meanwhile.
-    fn whole(&self, file: fs::File, name: &OsStr, seen: &Seen) -> io::Result<Option<Vec<u8>>> {
-        let mut bytes = Vec::with_capacity(usize::try_from(seen.size).unwrap_or(0));
-        // one byte more than it had says that it grew
-        file.take(seen.size + 1).read_to_end(&mut bytes)?;
+    /// The bytes of a range of the `file` of this name, unless it is written
+    /// meanwhile.
+    fn range(&self, mut file: fs::File, name: &OsStr, seen: &Seen, from: u64, length: u64) -> io::Result<Option<Vec<u8>>> {
+        let from = from.min(seen.size);
+        let most = length.min(seen.size - from);
+        file.seek(SeekFrom::Start(from))?;
+        let mut bytes = Vec::with_capacity(usize::try_from(most).unwrap_or(0));
+        // at its end, one byte more than it had says that it grew
+        let more = u64::from(from + most == seen.size);
+        file.take(most + more).read_to_end(&mut bytes)?;
         let after = self.look(At::top(name))?;
-        let whole = bytes.len() as u64 == seen.size && after.is_some_and(|after| after.untouched(seen));
-        Ok(whole.then_some(bytes))
+        let all = bytes.len() as u64 == most && after.is_some_and(|after| after.untouched(seen));
+        Ok(all.then_some(bytes))
     }
 }
 
@@ -325,9 +335,9 @@ impl Folder for Local {
         Ok(nothing_there(fs::symlink_metadata(self.path(at)?))?.map(|metadata| Seen::of(&metadata)))
     }
 
-    fn read(&self, name: &OsStr, seen: &Seen) -> io::Result<Option<Vec<u8>>> {
+    fn read_range(&self, name: &OsStr, seen: &Seen, from: u64, length: u64) -> io::Result<Option<Vec<u8>>> {
         match self.open(name, seen)? {
-            Some(file) => self.whole(file, name, seen),
+            Some(file) => self.range(file, name, seen, from, length),
             None => Ok(None),
         }
     }
@@ -526,8 +536,38 @@ fn time_shown(nanos: i64) -> String {
 
 /// The event of one file, as `file-poll` publishes it.
 pub(super) fn event(name: &str, seen: Seen, body: &RawValue) -> Vec<u8> {
+    message(name, seen, None, body.get())
+}
+
+/// Which part of its file an event holds, where `file-poll` cuts files.
+#[derive(Clone, Copy)]
+pub(super) struct Piece {
+    /// From 1.
+    pub part: u64,
+    pub last: bool,
+    /// The number of its first record in the file.
+    pub first_record: u64,
+}
+
+/// The event of one part of a file.
+pub(super) fn part_event(name: &str, seen: Seen, piece: Piece, body: &RawValue) -> Vec<u8> {
+    message(name, seen, Some(piece), body.get())
+}
+
+/// The bytes of a part's event beside the digits of its number and of that of
+/// its first record, and beside what its text takes between the quotes, with
+/// `last` false.
+pub(super) fn part_frame(name: &str, seen: Seen) -> usize {
+    let none = Piece { part: 0, last: false, first_record: 0 };
+    message(name, seen, Some(none), "\"\"").len() - 2
+}
+
+fn message(name: &str, seen: Seen, piece: Option<Piece>, body: &str) -> Vec<u8> {
     let (name, modified) = (Value::from(name), Value::from(time_shown(seen.modified)));
-    format!(r#"{{"name":{name},"size":{},"modified":{modified},"body":{body}}}"#, seen.size).into_bytes()
+    let piece = piece.map_or_else(String::new, |Piece { part, last, first_record }| {
+        format!(r#""part":{part},"last":{last},"first_record":{first_record},"#)
+    });
+    format!(r#"{{"name":{name},"size":{},"modified":{modified},{piece}"body":{body}}}"#, seen.size).into_bytes()
 }
 
 /// The name and the body of an event, as `file-out` reads it; the rest of it
@@ -724,9 +764,9 @@ pub(super) mod tests {
             (self.1)("look", at.1)?;
             self.0.look(at)
         }
-        fn read(&self, name: &OsStr, seen: &Seen) -> io::Result<Option<Vec<u8>>> {
+        fn read_range(&self, name: &OsStr, seen: &Seen, from: u64, length: u64) -> io::Result<Option<Vec<u8>>> {
             (self.1)("read", name)?;
-            self.0.read(name, seen)
+            self.0.read_range(name, seen, from, length)
         }
         /// What is refused with EPERM is another user's.
         fn owner_moves(&self, name: &OsStr) -> io::Result<bool> {
@@ -820,7 +860,64 @@ pub(super) mod tests {
         a_folder_is_known_however_its_path_is_written,
         a_listing_says_what_each_wanted_name_is_or_fails,
         a_new_name_is_given_only_when_it_is_free,
+        a_range_of_a_file_is_what_it_has_there,
+        a_range_of_a_file_that_became_another_one_is_none,
     );
+
+    fn a_range_of_a_file_is_what_it_has_there(on: Kind) {
+        let temp = Temp::on(on);
+        // more than one answer of a server takes
+        let has: Vec<u8> = (0..200_000u32).map(|n| (n % 251) as u8).collect();
+        temp.write("a", &has);
+        temp.write("empty", "");
+        let folder = temp.made();
+        for (name, has) in [("a", &has[..]), ("empty", &[][..])] {
+            let name = OsStr::new(name);
+            let seen = folder.look(At::top(name)).unwrap().unwrap();
+            let size = has.len() as u64;
+            assert_eq!(folder.read(name, &seen).unwrap().as_deref(), Some(has));
+            for (from, length) in [
+                (0, u64::MAX),
+                (0, size),
+                (0, 10),
+                (10, 0),
+                (10, 20),
+                (32_760, 70_000),
+                (size.saturating_sub(10), 10),
+                (size.saturating_sub(10), 100),
+                (size, 10),
+                (size + 10, 10),
+                (u64::MAX, u64::MAX),
+            ] {
+                let begin = from.min(size) as usize;
+                let end = from.saturating_add(length).min(size) as usize;
+                let got = folder.read_range(name, &seen, from, length).unwrap();
+                assert_eq!(got.as_deref(), Some(&has[begin..end]), "{name:?}: {length} from {from}");
+            }
+        }
+    }
+
+    /// Between two calls another file takes the name, or it is written again.
+    fn a_range_of_a_file_that_became_another_one_is_none(on: Kind) {
+        let acts: [(&str, fn(&Temp)); 5] = [
+            ("replaced", |temp| temp.put("a", "abcdefgh")),
+            ("longer", |temp| temp.again("a", "12345678 and more", true)),
+            ("shorter", |temp| temp.again("a", "123", true)),
+            ("written again", |temp| temp.put("a", "12345678")),
+            ("removed", |temp| fs::remove_file(temp.0.join("a")).unwrap()),
+        ];
+        for (what, act) in acts {
+            let temp = Temp::on(on);
+            temp.write("a", "12345678");
+            let (folder, name) = (temp.made(), OsStr::new("a"));
+            let seen = folder.look(At::top(name)).unwrap().unwrap();
+            assert_eq!(folder.read_range(name, &seen, 0, 2).unwrap().unwrap(), b"12", "{what}");
+            act(&temp);
+            for (from, length) in [(2, 2), (6, 2), (0, u64::MAX), (100, 1)] {
+                assert_eq!(folder.read_range(name, &seen, from, length).unwrap(), None, "{what}: {length} from {from}");
+            }
+        }
+    }
 
     fn no_name_leads_out_of_the_folder(on: Kind) {
         let (temp, outside) = (Temp::on(on), Temp::new());
@@ -879,7 +976,10 @@ pub(super) mod tests {
             let file = folder.open(name, &seen).unwrap().unwrap();
             changed(&temp, "a", act);
             if while_open {
-                assert!(folder.whole(file, name, &seen).unwrap().is_none());
+                assert!(folder.range(file, name, &seen, 0, u64::MAX).unwrap().is_none());
+                // a range that stops short of its end as well
+                let file = fs::File::open(temp.0.join("a")).unwrap();
+                assert!(folder.range(file, name, &seen, 0, 0).unwrap().is_none());
             } else {
                 assert!(folder.open(name, &seen).unwrap().is_none());
             }

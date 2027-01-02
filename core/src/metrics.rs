@@ -722,6 +722,7 @@ pub fn render(gauges: &[Gauge]) -> String {
 
     crate::queue_metrics(&mut out, esc);
     crate::waiting_metrics(&mut out, esc);
+    crate::room::room_metrics(&mut out);
 
     out.push_str("# HELP vejas_emit_duplicates_total Emits of a flow, or alerts of a detect unit, that the stream dropped for a duplicate of one it holds, by their id (ADR-0043).\n");
     out.push_str("# TYPE vejas_emit_duplicates_total counter\n");
@@ -1556,7 +1557,7 @@ mod tests {
     /// page lists under "Every family", are the same.
     #[test]
     fn the_page_lists_every_family() {
-        let sources = [include_str!("metrics.rs"), include_str!("dlq_gauge.rs"), include_str!("waiting.rs")];
+        let sources = [include_str!("metrics.rs"), include_str!("dlq_gauge.rs"), include_str!("waiting.rs"), include_str!("room.rs")];
         let mut written = std::collections::BTreeSet::new();
         for source in sources {
             let source = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();

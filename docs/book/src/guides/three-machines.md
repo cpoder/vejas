@@ -19,6 +19,8 @@ first.
   together with it.
 - **Three ports** open between them: 4222 for the bus, 6222 for the bus's servers
   between themselves, 8686 for the runtime.
+- **Disks**: the smallest of the three decides how much the cluster keeps
+  ([How much it keeps](#how-much-it-keeps)).
 - **Clocks** kept by NTP.
 - **Something in front** that sends each request to a machine that is ready: a load
   balancer or a proxy. See [One address](#one-address).
@@ -127,6 +129,33 @@ docker compose run --rm cluster status
 
 Go on to the next one once `status` ends with 0. Read [Upgrade](upgrading.md)
 before you change the version.
+
+## How much it keeps
+
+Two limits are written when the cluster is made, the same on the three machines:
+
+- each server of the bus keeps `--store` at most (`max_file_store` in
+  `machine/nats.conf`), by default half of what was free on the disk of `m1`;
+- the stream of the messages holds less (`VEJAS_STREAM_MAX_BYTES` in
+  `vejas.env`): the rest is for the other streams.
+
+When the stream is full it refuses what comes: a webhook gets 503, sources wait,
+and a flow or a detect unit
+[holds on the bus](../concepts/composition.md#an-emit-the-bus-has-no-room-for)
+until what it emits is stored. Nothing is lost. The runtime says it from 80 % on.
+Set an age limit (`VEJAS_STREAM_MAX_AGE_SECS`) so that old messages make room by
+themselves.
+
+A server that is past its own limit takes nothing more, and `status` says it.
+
+To keep more, here 100 GB with a stream of 75 GB, on each of the three machines:
+
+1. write `max_file_store: 100000000000` in `machine/nats.conf`, then
+   `docker compose kill -s HUP nats`. It can be raised, not lowered;
+2. write `"store": 100000000000` in `cluster.json`, for the machines to come;
+3. write `VEJAS_STREAM_MAX_BYTES=75000000000` in `vejas.env`;
+4. then, one machine after the other: `docker compose up -d`, and go on once
+   `status` ends with 0.
 
 ## When a machine stops
 

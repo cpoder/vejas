@@ -61,6 +61,8 @@ The runtime:
 - `vejas_bus_connected`: 0 while the connection to the bus is down.
 - `vejas_runs_held_bytes`: what the runs hold together.
 - `vejas_runs_refused_total`: runs refused for what the runs hold together.
+- `vejas_stream_bytes`: what the runtime's stream holds.
+- `vejas_stream_max_bytes`: what it holds at most; absent with no limit in bytes.
 - `vejas_http_requests_failed_total`: requests of the panel and API server that stopped on an error of the runtime.
 - `vejas_agent_calls_total{outcome}`: calls on the agent's credential, by what became of them.
 - `vejas_tls_certificate_end_timestamp_seconds`: when the certificate the runtime serves ends, in seconds since 1970; absent when it speaks in clear.
@@ -171,7 +173,31 @@ message waits, once that is more than ten minutes. In `/metrics`:
 With no limit on the stream, a look comes every 30 s: one listing of the
 consumers, and one question for each unit that waits.
 
+## A stream that fills
+
+A stream with a limit in bytes that refuses what comes past it
+(`VEJAS_STREAM_MAX_BYTES`, `discard: new`) loses nothing, and takes nothing once
+it is full. From 80 % of the limit on, the runtime says it once, and again after
+the stream has been under 70 %:
+
+```text
+[vejas] stream VEJAS is filling: it holds 24 GB of the 30 GB it may. Full, it refuses what comes and loses nothing. Set an age limit (VEJAS_STREAM_MAX_AGE_SECS), purge what is not needed, or raise VEJAS_STREAM_MAX_BYTES
+```
+
+From 99 % on it says that the stream is full: a message is refused where it does
+not fit, so a stream that refuses stands a little under its limit. A unit whose
+emit is refused
+[holds on the bus](../concepts/composition.md#an-emit-the-bus-has-no-room-for)
+until there is room. Both are also
+events on `vx.dlq.events` (`stream_filling`, `stream_full`). These are messages of
+the stream too: one that does not fit is not published, and the log says so.
+`vejas_stream_bytes` and `vejas_stream_max_bytes` are the figures.
+
 ## What waits near the stream's limits
+
+The limits of this section let go of messages. A limit with `discard: new`, as
+`VEJAS_STREAM_MAX_BYTES` sets it, lets go of none: see
+[A stream that fills](#a-stream-that-fills).
 
 A limit of the stream, `VEJAS_STREAM_MAX_AGE_SECS`, a number of messages or of
 bytes, counts whether a unit read a message or not: what waits longer for a
